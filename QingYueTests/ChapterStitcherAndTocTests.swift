@@ -125,4 +125,59 @@ final class ChapterStitcherAndTocTests: XCTestCase {
             "第6章 結局",
         ])
     }
+
+    func testTocAnalysisExtractsFullTocAndPagination() {
+        let infoHTML = """
+        <html><body>
+          <div class="chapter-list">
+            <a href="/book/1/1.html">第1章 初遇</a>
+            <a href="/book/1/2.html">第2章 啟程</a>
+            <a href="/book/1/3.html">第3章 試煉</a>
+            <a href="/book/1/4.html">第4章 破曉</a>
+            <a href="/book/1/5.html">第5章 歸途</a>
+          </div>
+          <a href="/book/1/all.html">查看全部章節</a>
+          <div class="listpage">
+            <select name="pageselect">
+              <option value="/book/1/index_1.html">第1-20章</option>
+              <option value="/book/1/index_2.html">第21-40章</option>
+              <option value="/book/1/index_3.html">第41-60章</option>
+            </select>
+            <a href="/book/1/index_2.html">下一頁</a>
+          </div>
+        </body></html>
+        """
+        let analysis = TocExtractor.analyzeTocPage(fromHTML: infoHTML, baseURL: "https://ex.com/book/1/")
+        XCTAssertEqual(analysis.fullTocURL, "https://ex.com/book/1/all.html")
+        XCTAssertEqual(analysis.paginatedURLs, [
+            "https://ex.com/book/1/index_1.html",
+            "https://ex.com/book/1/index_2.html",
+            "https://ex.com/book/1/index_3.html",
+        ])
+        XCTAssertEqual(analysis.nextPageURL, "https://ex.com/book/1/index_2.html")
+    }
+
+    func testMergePaginatedTocPagesStripsRepeatedLatestHeader() {
+        let latestPreview = [
+            TocItem(title: "第60章 最新章", url: "https://ex.com/book/1/60.html"),
+            TocItem(title: "第59章 前夜", url: "https://ex.com/book/1/59.html"),
+        ]
+        let page1 = latestPreview + [
+            TocItem(title: "第1章 開端", url: "https://ex.com/book/1/1.html"),
+            TocItem(title: "第2章 相遇", url: "https://ex.com/book/1/2.html"),
+        ]
+        let page2 = latestPreview + [
+            TocItem(title: "第3章 歷練", url: "https://ex.com/book/1/3.html"),
+            TocItem(title: "第4章 危機", url: "https://ex.com/book/1/4.html"),
+        ]
+        let merged = TocExtractor.mergePaginatedTocPages([page1, page2])
+        XCTAssertEqual(merged.map(\.title), [
+            "第1章 開端",
+            "第2章 相遇",
+            "第3章 歷練",
+            "第4章 危機",
+            "第59章 前夜",
+            "第60章 最新章",
+        ])
+    }
 }

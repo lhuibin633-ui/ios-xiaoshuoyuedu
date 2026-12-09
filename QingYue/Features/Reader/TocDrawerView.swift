@@ -16,7 +16,9 @@ struct TocDrawerView: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(theme.titleColor)
                             .lineLimit(1)
-                        Text(viewModel.tocItems.isEmpty ? "章节目录" : "共 \(viewModel.tocItems.count) 章 · 已缓存 \(viewModel.bookCachedCount) 章")
+                        Text(viewModel.tocItems.isEmpty
+                            ? "章节目录"
+                            : "共 \(viewModel.tocItems.count) 章 · 已缓存 \(viewModel.bookCachedCount) 章\(viewModel.isTocLoading ? " · 正在加载更多…" : "")")
                             .font(.caption2)
                             .foregroundStyle(theme.mutedColor)
                     }

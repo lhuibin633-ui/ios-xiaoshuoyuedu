@@ -217,30 +217,183 @@ public final class WebPageFetcher: @unchecked Sendable {
         }
     }
 
-    /// 抓取并解析目录页（必要时回退隐藏 WKWebView）
+    /// 抓取并解析完整目录页：
+    /// 1. 自动识别简介页中的「查看全部章节 / 完整目录」子页链接
+    /// 2. 自动展开 `<select>` 下拉分页目录或跟随「下一页」抓取全部目录分页并合并去重
+    /// 3. 遇到 JS 动态渲染目录时自动回退至离屏隐藏 WKWebView
     public func fetchToc(urlString: String, fallbackCharset: String? = nil) async throws -> [TocItem] {
         var lastError: Error?
+        var urlSessionItems: [TocItem] = []
+        var usedPaginationOrFullToc = false
+
         do {
             let page = try await fetchHTML(urlString: urlString, fallbackCharset: fallbackCharset)
-            let items = TocExtractor.extractToc(fromHTML: page.html, baseURL: page.finalURL)
-            if items.count >= 3 {
+            let (items, expanded) = await resolveCompleteToc(
+                initialPage: page,
+                fallbackCharset: page.charset.isEmpty ? fallbackCharset : page.charset
+            )
+            urlSessionItems = items
+            usedPaginationOrFullToc = expanded
+            if items.count >= 35 || (expanded && items.count >= 3) {
                 return items
             }
         } catch {
             lastError = error
         }
 
+        // 若目录项偏少且未发现静态分页，尝试离屏 WKWebView 渲染（兼容 AJAX/JS 动态展开的目录页）
         if let url = URL(string: urlString),
            let rendered = try? await HiddenWebFetcher.shared.fetchRenderedHTML(url: url, timeout: 15) {
-            let items = TocExtractor.extractToc(fromHTML: rendered.html, baseURL: rendered.finalURL)
-            if !items.isEmpty {
-                return items
+            let (renderedItems, _) = await resolveCompleteToc(
+                initialPage: rendered,
+                fallbackCharset: rendered.charset.isEmpty ? fallbackCharset : rendered.charset
+            )
+            if renderedItems.count > urlSessionItems.count {
+                return renderedItems
             }
         }
 
-        if let lastError {
+        if !urlSessionItems.isEmpty {
+            return urlSessionItems
+        }
+        if let lastError, !usedPaginationOrFullToc {
             throw lastError
         }
         return []
+    }
+
+    private func resolveCompleteToc(
+        initialPage: FetchedPage,
+        fallbackCharset: String?
+    ) async -> (items: [TocItem], expanded: Bool) {
+        var activePage = initialPage
+        var analysis = TocExtractor.analyzeTocPage(fromHTML: activePage.html, baseURL: activePage.finalURL)
+        var expanded = false
+
+        // 1. 若当前页是书籍简介页且存在「查看全部章节 / 完整目录」入口，优先跳转至完整目录页
+        if let fullURL = analysis.fullTocURL, !NovelExtractor.isSameURL(fullURL, activePage.finalURL) {
+            if let fullPage = try? await fetchHTML(
+                urlString: fullURL,
+                referer: activePage.finalURL,
+                fallbackCharset: fallbackCharset
+            ) {
+                let fullAnalysis = TocExtractor.analyzeTocPage(fromHTML: fullPage.html, baseURL: fullPage.finalURL)
+                if fullAnalysis.items.count > analysis.items.count
+                    || fullAnalysis.paginatedURLs.count >= 2
+                    || fullAnalysis.nextPageURL != nil {
+                    activePage = fullPage
+                    analysis = fullAnalysis
+                    expanded = true
+                }
+            }
+        }
+
+        // 2. 优先使用 <select><option> 给出的全部分页目录 URL（并发抓取，速度最快）
+        if analysis.paginatedURLs.count >= 2 {
+            let maxPages = 60
+            let pageURLs = Array(analysis.paginatedURLs.prefix(maxPages))
+            let firstKey = NovelChapter.normalizeURLKey(activePage.finalURL) ?? activePage.finalURL
+            var pagesByIndex: [Int: [TocItem]] = [:]
+
+            var pendingIndices: [(index: Int, url: String)] = []
+            for (idx, pageURL) in pageURLs.enumerated() {
+                let key = NovelChapter.normalizeURLKey(pageURL) ?? pageURL
+                if key == firstKey {
+                    pagesByIndex[idx] = analysis.items
+                } else {
+                    pendingIndices.append((idx, pageURL))
+                }
+            }
+
+            let referer = activePage.finalURL
+            let charset = fallbackCharset
+            let chunkSize = 4
+            var cursor = 0
+            while cursor < pendingIndices.count {
+                let end = min(pendingIndices.count, cursor + chunkSize)
+                let batch = Array(pendingIndices[cursor..<end])
+                cursor = end
+
+                let batchResults = await withTaskGroup(of: (Int, [TocItem]).self) { group in
+                    for entry in batch {
+                        group.addTask { [weak self] in
+                            guard let self else { return (entry.index, []) }
+                            guard let fetched = try? await self.fetchHTML(
+                                urlString: entry.url,
+                                referer: referer,
+                                fallbackCharset: charset
+                            ) else {
+                                return (entry.index, [])
+                            }
+                            return (entry.index, TocExtractor.extractToc(fromHTML: fetched.html, baseURL: fetched.finalURL))
+                        }
+                    }
+                    var out: [(Int, [TocItem])] = []
+                    for await pair in group {
+                        out.append(pair)
+                    }
+                    return out
+                }
+
+                for (idx, items) in batchResults where !items.isEmpty {
+                    pagesByIndex[idx] = items
+                }
+            }
+
+            let orderedPages = (0..<pageURLs.count).compactMap { pagesByIndex[$0] }
+            let merged = TocExtractor.mergePaginatedTocPages(orderedPages.isEmpty ? [analysis.items] : orderedPages)
+            return (merged, true)
+        }
+
+        // 3. 否则若存在「下一页 / 下一頁」链接，顺序翻页直到目录末尾
+        if var nextURL = analysis.nextPageURL {
+            let maxPages = 50
+            var visited = Set<String>([NovelChapter.normalizeURLKey(activePage.finalURL) ?? activePage.finalURL])
+            var collectedPages: [[TocItem]] = [analysis.items]
+            var seenURLs = Set<String>(analysis.items.map { NovelChapter.normalizeURLKey($0.url) ?? $0.url })
+            var referer = activePage.finalURL
+            var emptyStreak = 0
+
+            while collectedPages.count < maxPages {
+                let key = NovelChapter.normalizeURLKey(nextURL) ?? nextURL
+                if visited.contains(key) { break }
+                visited.insert(key)
+
+                guard let fetched = try? await fetchHTML(
+                    urlString: nextURL,
+                    referer: referer,
+                    fallbackCharset: fallbackCharset
+                ) else {
+                    break
+                }
+                let pageAnalysis = TocExtractor.analyzeTocPage(fromHTML: fetched.html, baseURL: fetched.finalURL)
+                guard !pageAnalysis.items.isEmpty else { break }
+
+                let newCount = pageAnalysis.items.reduce(0) { acc, item in
+                    let k = NovelChapter.normalizeURLKey(item.url) ?? item.url
+                    return acc + (seenURLs.contains(k) ? 0 : 1)
+                }
+                for item in pageAnalysis.items {
+                    seenURLs.insert(NovelChapter.normalizeURLKey(item.url) ?? item.url)
+                }
+
+                if newCount == 0 {
+                    emptyStreak += 1
+                    if emptyStreak >= 2 { break }
+                } else {
+                    emptyStreak = 0
+                    collectedPages.append(pageAnalysis.items)
+                }
+
+                referer = fetched.finalURL
+                guard let following = pageAnalysis.nextPageURL else { break }
+                nextURL = following
+            }
+
+            let merged = TocExtractor.mergePaginatedTocPages(collectedPages)
+            return (merged, collectedPages.count > 1 || expanded)
+        }
+
+        return (analysis.items, expanded)
     }
 }

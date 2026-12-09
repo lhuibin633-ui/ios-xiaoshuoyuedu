@@ -53,15 +53,19 @@ struct ScrollReaderView: UIViewRepresentable {
         scrollView.addSubview(stack)
 
         let widthConstraint = stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor)
-        let maxWidthConstraint = stack.widthAnchor.constraint(lessThanOrEqualToConstant: 740)
-        widthConstraint.priority = .defaultHigh
+        widthConstraint.priority = UILayoutPriority(999)
+        let maxViewportWidthConstraint = stack.widthAnchor.constraint(lessThanOrEqualTo: scrollView.frameLayoutGuide.widthAnchor)
+        let maxReadableWidthConstraint = stack.widthAnchor.constraint(lessThanOrEqualToConstant: 740)
+        let contentWidthConstraint = scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor)
 
         NSLayoutConstraint.activate([
+            contentWidthConstraint,
             stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
             stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
-            stack.centerXAnchor.constraint(equalTo: scrollView.frameLayoutGuide.centerXAnchor),
+            stack.centerXAnchor.constraint(equalTo: scrollView.contentLayoutGuide.centerXAnchor),
             widthConstraint,
-            maxWidthConstraint,
+            maxViewportWidthConstraint,
+            maxReadableWidthConstraint,
         ])
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
@@ -551,8 +555,10 @@ private final class ChapterSectionView: UIView {
         // 章节标题
         let titleLabel = UILabel()
         titleLabel.numberOfLines = 0
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let titlePara = NSMutableParagraphStyle()
         titlePara.lineHeightMultiple = 1.38
+        titlePara.lineBreakMode = .byCharWrapping
         let titleText = converter.convert(chapter.title, mode: mode, convertQuotes: convertQuotes)
         titleLabel.attributedText = NSAttributedString(string: titleText, attributes: [
             .font: settings.fontFamily.uiFont(size: CGFloat(settings.fontSize * 1.24), bold: true),
@@ -585,6 +591,7 @@ private final class ChapterSectionView: UIView {
         metaLabel.text = infoParts.joined(separator: "  ·  ")
         metaLabel.font = .systemFont(ofSize: 12)
         metaLabel.textColor = theme.uiMutedColor
+        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         metaRow.addArrangedSubview(metaLabel)
         metaRow.addArrangedSubview(UIView())
 
@@ -605,6 +612,7 @@ private final class ChapterSectionView: UIView {
                 wrapper.layer.cornerRadius = 6
                 let label = UILabel()
                 label.numberOfLines = 0
+                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 let converted = converter.convert(raw, mode: mode, convertQuotes: convertQuotes)
                 label.attributedText = NSAttributedString(string: converted, attributes: [
                     .font: bodyFont,

@@ -162,7 +162,7 @@ public enum NovelExtractor {
     private static let titleSplitRegex = makeRegex("[\\s]*[-_|｜–—]+[\\s]*")
     private static let titlePageSuffixRegex = makeRegex("\\s*[（(]\\s*\\d+\\s*/\\s*\\d+\\s*[）)]\\s*$")
     private static let titleSiteSuffixRegex = makeRegex("\\s*[-_|｜]\\s*(最新章节|全文阅读|无弹窗|笔趣阁|筆趣閣).*$", options: .caseInsensitive)
-    private static let crumbIgnoreRegex = makeRegex("^(首页|首頁|主页|主頁|玄幻|奇幻|武侠|仙侠|都市|言情|科幻|历史|军事|游戏|网游|轻小说|其他|排行|书库|分類|分类)$", options: .caseInsensitive)
+    private static let crumbIgnoreRegex = makeRegex("^(首页|首頁|主页|主頁|阅读记录|閱讀記錄|书架|書架|我的书架|我的書架|历史记录|歷史記錄|最近阅读|最近閱讀|登录|登錄|注册|註冊|搜索|玄幻|奇幻|武侠|仙侠|都市|言情|科幻|历史|军事|游戏|网游|轻小说|其他|排行|书库|分類|分类)$", options: .caseInsensitive)
     private static let siteWordRegex = makeRegex("小[说說][网網]|笔趣阁|筆趣閣|阅读|閱讀|在线|在線", options: .caseInsensitive)
     private static let nextChapterLooseRegex = makeRegex("下一[章回节節话話]")
     private static let prevChapterLooseRegex = makeRegex("上一[章回节節话話]")
@@ -539,7 +539,8 @@ public enum NovelExtractor {
                 if filtered.isEmpty && !normalizedTitle.isEmpty {
                     let normLine = normalizeForCompare(line)
                     if normLine == normalizedTitle
-                        || (normLine.count < 60 && normLine.count > 4 && normalizedTitle.contains(normLine)) {
+                        || (normLine.count < 85 && min(normLine.count, normalizedTitle.count) > 4
+                            && (normalizedTitle.contains(normLine) || normLine.contains(normalizedTitle))) {
                         continue
                     }
                 }
