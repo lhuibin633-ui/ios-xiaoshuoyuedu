@@ -89,7 +89,7 @@ struct BookshelfView: View {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
                     .fill(Color(hex: 0xF5EFE1))
                     .frame(width: 86, height: 86)
-                Image(systemName: "book.pages.fill")
+                Image(systemName: "books.vertical.fill")
                     .font(.system(size: 38))
                     .foregroundStyle(Color(hex: 0xC06A22))
             }

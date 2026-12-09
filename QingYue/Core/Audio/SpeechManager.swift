@@ -134,7 +134,7 @@ public final class SpeechManager: NSObject, ObservableObject {
     public func setRate(_ rate: Double) {
         userRate = max(0.7, min(2.0, rate))
         if isPlaying {
-            sessionID += 1
+            activeUtteranceID = nil
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentParagraph()
         } else if isPaused {
@@ -145,7 +145,7 @@ public final class SpeechManager: NSObject, ObservableObject {
     public func setVoice(identifier: String) {
         preferredVoiceID = identifier
         if isPlaying {
-            sessionID += 1
+            activeUtteranceID = nil
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentParagraph()
         }
