@@ -1,0 +1,771 @@
+import Combine
+import Foundation
+import UIKit
+
+enum ReaderPanel: String, Identifiable {
+    case toc
+    case cache
+    case autoTTS
+    case theme
+    case settings
+
+    var id: String { rawValue }
+}
+
+/// 沉浸阅读器核心状态机：章节队列、分页拼接、预加载后 2 章、进度节流持久化、目录、自动滚屏、听书与音量键翻页
+@MainActor
+final class ReaderViewModel: ObservableObject {
+    @Published private(set) var chapters: [NovelChapter] = []
+    @Published private(set) var activeChapterIndex: Int = 0
+    @Published private(set) var isInitialLoading: Bool = true
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var isLoadingNext: Bool = false
+    @Published private(set) var isLoadingPrev: Bool = false
+
+    @Published var isHUDOpen: Bool = false
+    @Published var activePanel: ReaderPanel?
+    @Published var toastMessage: String?
+
+    // 滚动模式同步令牌
+    @Published private(set) var scrollResetToken: Int = 0
+    @Published private(set) var pendingScrollRatio: Double?
+    @Published var scrollProgressRatio: Double = 0
+    @Published var isAutoScrolling: Bool = false
+
+    // 左右分页状态
+    @Published var pagedPageIndex: Int = 0
+    @Published var pagedPageCount: Int = 1
+    @Published private(set) var pagedCommandToken: Int = 0
+    @Published private(set) var pagedTargetRatioOnChapterLoad: Double = 0
+    @Published private(set) var pagedAnimateNextCommand: Bool = false
+
+    // 听书高亮（章节 URL + 原始内容块索引）
+    @Published private(set) var ttsHighlightChapterURL: String = ""
+    @Published private(set) var ttsHighlightBlockIndex: Int = -1
+
+    // 目录状态
+    @Published private(set) var tocItems: [TocItem] = []
+    @Published private(set) var isTocLoading: Bool = false
+    @Published var tocReversed: Bool = false
+    @Published var tocSearchQuery: String = ""
+    @Published private(set) var cachedChapterURLs: Set<String> = []
+    @Published private(set) var bookCachedCount: Int = 0
+
+    // 站点自动进入开关状态
+    @Published private(set) var isCurrentHostAutoEnter: Bool = false
+    /// 自定义过滤规则版本号，触发 Scroll/Paged 视图重绘
+    @Published private(set) var contentRevision: Int = 0
+
+    let bookID: String
+    private let fallbackBookTitle: String
+    private let fallbackTocURL: String
+    private let initialPayload: ReaderLaunchPayload
+    private let database: DatabaseManager
+    private let cacheService: OfflineCacheService
+    private let settingsStore: SettingsStore
+    private let speechManager: SpeechManager
+    private let volumeHandler = VolumeButtonHandler()
+
+    private var memoryCache: [String: NovelChapter] = [:]
+    private var tocLoadedURL: String = ""
+    private var ttsBlockIndexMap: [Int] = []
+    private var saveProgressTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var isClosed = false
+
+    init(
+        payload: ReaderLaunchPayload,
+        database: DatabaseManager = .shared,
+        cacheService: OfflineCacheService = .shared,
+        settingsStore: SettingsStore = .shared,
+        speechManager: SpeechManager = .shared
+    ) {
+        self.initialPayload = payload
+        self.bookID = payload.bookID
+        self.fallbackBookTitle = payload.fallbackBookTitle
+        self.fallbackTocURL = payload.fallbackTocURL
+        self.database = database
+        self.cacheService = cacheService
+        self.settingsStore = settingsStore
+        self.speechManager = speechManager
+        bindSpeechCallbacks()
+        bindVolumeButtons()
+    }
+
+    var activeChapter: NovelChapter? {
+        guard !chapters.isEmpty else { return nil }
+        let safeIdx = max(0, min(activeChapterIndex, chapters.count - 1))
+        return chapters[safeIdx]
+    }
+
+    var effectiveTocURL: String {
+        if let toc = activeChapter?.tocURL, !toc.isEmpty { return toc }
+        return fallbackTocURL
+    }
+
+    var displayBookTitle: String {
+        if let raw = activeChapter?.bookTitle, !raw.isEmpty {
+            return tr(raw)
+        }
+        return fallbackBookTitle.isEmpty ? "清阅小说" : fallbackBookTitle
+    }
+
+    var displayChapterTitle: String {
+        guard let chap = activeChapter else { return "加载中…" }
+        return tr(chap.title)
+    }
+
+    var progressLabel: String {
+        if settingsStore.settings.pageMode == .paged {
+            return "\(pagedPageIndex + 1) / \(max(1, pagedPageCount)) 页"
+        }
+        let pct = Int((max(0, min(1, scrollProgressRatio)) * 100).rounded())
+        return "\(pct)%"
+    }
+
+    var hudProgressLabel: String {
+        if settingsStore.settings.pageMode == .paged {
+            return progressLabel
+        }
+        return "本章进度 \(progressLabel)"
+    }
+
+    var filteredTocItems: [TocItem] {
+        var list = tocReversed ? Array(tocItems.reversed()) : tocItems
+        let query = tocSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            list = list.filter { tr($0.title).lowercased().contains(query) || $0.title.lowercased().contains(query) }
+        }
+        return list
+    }
+
+    func tr(_ text: String) -> String {
+        settingsStore.convert(text)
+    }
+
+    // MARK: - 生命周期
+
+    func start() async {
+        isClosed = false
+        errorMessage = nil
+        updateVolumeKeyActivation()
+
+        if let initial = initialPayload.initialChapter {
+            chapters = [initial]
+            activeChapterIndex = 0
+            storeInMemory(initial)
+            isInitialLoading = false
+            await database.saveCachedChapter(initial, bookID: resolvedBookID(for: initial))
+            await afterChapterActivated(initial, restoreSavedProgress: true)
+
+            // 后台自动拼接同章分页（如 ch1.html + ch1_2.html）
+            if !initial.nextPageURL.isEmpty {
+                let filters = settingsStore.settings.customFilters
+                let stitched = await ChapterStitcher.stitchSubpages(
+                    initialChapter: initial,
+                    customFilters: filters,
+                    maxSubpages: 8
+                ) { subURL in
+                    let page = try await WebPageFetcher.shared.fetchHTML(
+                        urlString: subURL,
+                        referer: initial.url,
+                        fallbackCharset: initial.charset
+                    )
+                    return (html: page.html, finalURL: page.finalURL, charset: page.charset)
+                }
+                guard !isClosed else { return }
+                if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, initial.url) }),
+                   stitched.blocks.count > initial.blocks.count {
+                    chapters[idx] = stitched
+                    storeInMemory(stitched)
+                    contentRevision += 1
+                    await database.saveCachedChapter(stitched, bookID: resolvedBookID(for: stitched))
+                    showToast("已自动拼接本章全部 \(stitched.stitchedPages) 页")
+                    prefetchUpcoming(from: stitched)
+                }
+            } else {
+                prefetchUpcoming(from: initial)
+            }
+        } else {
+            isInitialLoading = true
+            do {
+                let loaded = try await fetchChapter(url: initialPayload.chapterURL, referer: nil)
+                guard !isClosed else { return }
+                chapters = [loaded]
+                activeChapterIndex = 0
+                isInitialLoading = false
+                await afterChapterActivated(loaded, restoreSavedProgress: true)
+                prefetchUpcoming(from: loaded)
+            } catch {
+                guard !isClosed else { return }
+                isInitialLoading = false
+                errorMessage = error.localizedDescription
+            }
+        }
+        await refreshCacheStats()
+    }
+
+    func cleanupOnExit() {
+        isClosed = true
+        isAutoScrolling = false
+        saveProgressTask?.cancel()
+        saveProgressNow()
+        volumeHandler.stop()
+        speechManager.onParagraphChanged = nil
+        speechManager.onChapterFinished = nil
+        speechManager.onNextChapterCommand = nil
+        speechManager.onPrevChapterCommand = nil
+        if speechManager.isActive {
+            speechManager.stop()
+        }
+    }
+
+    func retryInitialLoad() {
+        Task { await start() }
+    }
+
+    func updateVolumeKeyActivation() {
+        let shouldEnable = !isClosed
+            && settingsStore.settings.pageMode == .paged
+            && settingsStore.settings.volumeKeyPaging
+            && !speechManager.isActive
+        volumeHandler.setActive(shouldEnable)
+    }
+
+    // MARK: - 章节读写与预加载
+
+    private func resolvedBookID(for chapter: NovelChapter) -> String {
+        if !bookID.isEmpty { return bookID }
+        return NovelChapter.makeBookID(tocURL: chapter.tocURL, chapterURL: chapter.url, bookTitle: chapter.bookTitle)
+    }
+
+    private func storeInMemory(_ chapter: NovelChapter) {
+        let key = NovelChapter.normalizeURLKey(chapter.url) ?? chapter.url
+        memoryCache[key] = chapter
+    }
+
+    private func fetchChapter(url: String, referer: String?, forceRefresh: Bool = false) async throws -> NovelChapter {
+        let key = NovelChapter.normalizeURLKey(url) ?? url
+        if !forceRefresh, let cached = memoryCache[key] {
+            return cached
+        }
+        let chapter = try await cacheService.getOrFetchChapter(
+            url: url,
+            bookID: bookID,
+            referer: referer,
+            fallbackCharset: activeChapter?.charset,
+            customFilters: settingsStore.settings.customFilters,
+            forceRefresh: forceRefresh
+        )
+        storeInMemory(chapter)
+        if !NovelExtractor.isSameURL(url, chapter.url) {
+            memoryCache[key] = chapter
+        }
+        return chapter
+    }
+
+    private func prefetchUpcoming(from chapter: NovelChapter) {
+        guard settingsStore.settings.autoPreload else { return }
+        cacheService.prefetchUpcoming(
+            from: chapter,
+            count: 2,
+            bookID: resolvedBookID(for: chapter),
+            customFilters: settingsStore.settings.customFilters
+        )
+    }
+
+    private func afterChapterActivated(_ chapter: NovelChapter, restoreSavedProgress: Bool) async {
+        let bID = resolvedBookID(for: chapter)
+        let titleSimplified = ChineseConverter.shared.convert(
+            chapter.bookTitle.isEmpty ? fallbackBookTitle : chapter.bookTitle,
+            mode: settingsStore.settings.convertMode,
+            convertQuotes: settingsStore.settings.convertQuotes
+        )
+        let chapterSimplified = tr(chapter.title)
+
+        await database.upsertBook(
+            id: bID,
+            title: titleSimplified,
+            originalTitle: chapter.bookTitle.isEmpty ? fallbackBookTitle : chapter.bookTitle,
+            sourceHost: chapter.host,
+            tocURL: chapter.tocURL.isEmpty ? fallbackTocURL : chapter.tocURL,
+            lastChapterURL: chapter.url,
+            lastChapterTitle: chapterSimplified
+        )
+
+        isCurrentHostAutoEnter = chapter.host.isEmpty ? false : await database.isAutoEnterEnabled(host: chapter.host)
+
+        if restoreSavedProgress, let saved = await database.loadProgress(chapterURL: chapter.url) {
+            scrollProgressRatio = saved.scrollRatio
+            pendingScrollRatio = saved.scrollRatio > 0.01 ? saved.scrollRatio : nil
+            pagedPageIndex = max(0, saved.pageIndex)
+            pagedTargetRatioOnChapterLoad = -1 // 表示优先使用 pagedPageIndex
+        } else {
+            scrollProgressRatio = 0
+            pendingScrollRatio = nil
+        }
+        scrollResetToken += 1
+        pagedAnimateNextCommand = false
+        pagedCommandToken += 1
+    }
+
+    func jumpToChapter(url: String, initialRatio: Double = 0, autoStartTTS: Bool = false) async {
+        guard !url.isEmpty else { return }
+        let wasSpeaking = autoStartTTS || speechManager.isPlaying
+        if speechManager.isActive {
+            speechManager.stop(deactivateSession: !wasSpeaking)
+        }
+        isAutoScrolling = false
+        showToast("正在加载章节…")
+
+        do {
+            let nextChapter = try await fetchChapter(url: url, referer: activeChapter?.url)
+            guard !isClosed else { return }
+            chapters = [nextChapter]
+            activeChapterIndex = 0
+            pagedTargetRatioOnChapterLoad = max(0, min(1, initialRatio))
+            pagedPageIndex = 0
+            scrollProgressRatio = initialRatio
+            pendingScrollRatio = initialRatio > 0.01 ? initialRatio : nil
+            activePanel = nil
+            isHUDOpen = false
+
+            await recordBookAndHost(for: nextChapter)
+            scrollResetToken += 1
+            pagedAnimateNextCommand = false
+            pagedCommandToken += 1
+
+            prefetchUpcoming(from: nextChapter)
+            await refreshCacheStats()
+            showToast(tr(nextChapter.title))
+
+            if wasSpeaking {
+                startTTS(fromBlockIndex: 0)
+            }
+        } catch {
+            showToast("章节加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func recordBookAndHost(for chapter: NovelChapter) async {
+        let bID = resolvedBookID(for: chapter)
+        let titleSimplified = tr(chapter.bookTitle.isEmpty ? fallbackBookTitle : chapter.bookTitle)
+        await database.upsertBook(
+            id: bID,
+            title: titleSimplified,
+            originalTitle: chapter.bookTitle.isEmpty ? fallbackBookTitle : chapter.bookTitle,
+            sourceHost: chapter.host,
+            tocURL: chapter.tocURL.isEmpty ? fallbackTocURL : chapter.tocURL,
+            lastChapterURL: chapter.url,
+            lastChapterTitle: tr(chapter.title)
+        )
+        isCurrentHostAutoEnter = chapter.host.isEmpty ? false : await database.isAutoEnterEnabled(host: chapter.host)
+    }
+
+    func goNextChapter(autoStartTTS: Bool = false) async {
+        guard let next = activeChapter?.nextURL, !next.isEmpty else {
+            showToast("已是当前最新章节")
+            return
+        }
+        await jumpToChapter(url: next, initialRatio: 0, autoStartTTS: autoStartTTS)
+    }
+
+    func goPrevChapter(toLastPage: Bool = false, autoStartTTS: Bool = false) async {
+        guard let prev = activeChapter?.prevURL, !prev.isEmpty else {
+            showToast("已是第一章")
+            return
+        }
+        await jumpToChapter(url: prev, initialRatio: toLastPage ? 1.0 : 0.0, autoStartTTS: autoStartTTS)
+    }
+
+    /// 滚屏模式：触底无缝追加下一章（最多保留 10 章防止内存上涨）
+    func appendNextChapterInScroll() async {
+        guard !isLoadingNext, let last = chapters.last, !last.nextURL.isEmpty else { return }
+        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, last.nextURL) }) { return }
+
+        isLoadingNext = true
+        defer { isLoadingNext = false }
+
+        do {
+            let nextChap = try await fetchChapter(url: last.nextURL, referer: last.url)
+            guard !isClosed else { return }
+            if chapters.contains(where: { NovelExtractor.isSameURL($0.url, nextChap.url) }) { return }
+            chapters.append(nextChap)
+            if chapters.count > 10 && activeChapterIndex > 2 {
+                chapters.removeFirst()
+                activeChapterIndex = max(0, activeChapterIndex - 1)
+            }
+            prefetchUpcoming(from: nextChap)
+        } catch {
+            showToast("下一章加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 滚屏模式：顶部加载上一章
+    func prependPrevChapterInScroll() async {
+        guard !isLoadingPrev, let first = chapters.first, !first.prevURL.isEmpty else { return }
+        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, first.prevURL) }) { return }
+
+        isLoadingPrev = true
+        defer { isLoadingPrev = false }
+
+        do {
+            let prevChap = try await fetchChapter(url: first.prevURL, referer: first.url)
+            guard !isClosed else { return }
+            if chapters.contains(where: { NovelExtractor.isSameURL($0.url, prevChap.url) }) { return }
+            chapters.insert(prevChap, at: 0)
+            activeChapterIndex += 1
+        } catch {
+            showToast("上一章加载失败：\(error.localizedDescription)")
+        }
+    }
+
+    func handleScrollSpy(chapterURL: String, ratio: Double) {
+        scrollProgressRatio = max(0, min(1, ratio))
+        if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, chapterURL) }),
+           idx != activeChapterIndex {
+            activeChapterIndex = idx
+            let current = chapters[idx]
+            Task {
+                await recordBookAndHost(for: current)
+                prefetchUpcoming(from: current)
+            }
+        }
+        scheduleSaveProgress()
+    }
+
+    func clearPendingScrollRatio() {
+        pendingScrollRatio = nil
+    }
+
+    // MARK: - 左右分页控制
+
+    func updatePagedState(pageIndex: Int, pageCount: Int) {
+        pagedPageCount = max(1, pageCount)
+        pagedPageIndex = max(0, min(pageIndex, pagedPageCount - 1))
+        scheduleSaveProgress()
+    }
+
+    func turnToNextPage() {
+        if pagedPageIndex < pagedPageCount - 1 {
+            pagedPageIndex += 1
+            pagedAnimateNextCommand = true
+            pagedCommandToken += 1
+            scheduleSaveProgress()
+        } else {
+            Task { await goNextChapter() }
+        }
+    }
+
+    func turnToPrevPage() {
+        if pagedPageIndex > 0 {
+            pagedPageIndex -= 1
+            pagedAnimateNextCommand = true
+            pagedCommandToken += 1
+            scheduleSaveProgress()
+        } else {
+            Task { await goPrevChapter(toLastPage: true) }
+        }
+    }
+
+    func consumePagedTargetRatio() -> Double {
+        let value = pagedTargetRatioOnChapterLoad
+        pagedTargetRatioOnChapterLoad = -1
+        return value
+    }
+
+    func switchPageMode(to mode: PageMode) {
+        if mode == .paged {
+            isAutoScrolling = false
+        }
+        settingsStore.update { $0.pageMode = mode }
+        pagedTargetRatioOnChapterLoad = mode == .paged ? scrollProgressRatio : -1
+        scrollResetToken += 1
+        pagedAnimateNextCommand = false
+        pagedCommandToken += 1
+        updateVolumeKeyActivation()
+    }
+
+    // MARK: - 进度持久化
+
+    private func scheduleSaveProgress() {
+        saveProgressTask?.cancel()
+        saveProgressTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveProgressNow()
+        }
+    }
+
+    private func saveProgressNow() {
+        guard let chap = activeChapter else { return }
+        let ratio: Double
+        if settingsStore.settings.pageMode == .paged {
+            ratio = pagedPageCount > 1 ? Double(pagedPageIndex) / Double(pagedPageCount - 1) : 0
+        } else {
+            ratio = scrollProgressRatio
+        }
+        let prog = ChapterProgress(
+            chapterURL: chap.url,
+            bookID: resolvedBookID(for: chap),
+            scrollRatio: (ratio * 1000).rounded() / 1000,
+            pageIndex: pagedPageIndex,
+            updatedAt: Date()
+        )
+        let db = database
+        Task.detached(priority: .utility) {
+            await db.saveProgress(prog)
+        }
+    }
+
+    // MARK: - HUD 与面板动作
+
+    func toggleHUD() {
+        if activePanel != nil {
+            activePanel = nil
+            return
+        }
+        isHUDOpen.toggle()
+    }
+
+    func dismissHUDAndPanels() {
+        activePanel = nil
+        isHUDOpen = false
+    }
+
+    func openPanel(_ panel: ReaderPanel) {
+        if activePanel == panel {
+            activePanel = nil
+            return
+        }
+        activePanel = panel
+        if panel == .toc {
+            Task { await loadTocIfNeeded() }
+        } else if panel == .cache {
+            Task { await refreshCacheStats() }
+        }
+    }
+
+    func cycleConvertMode() {
+        let next = settingsStore.settings.convertMode.next()
+        settingsStore.update { $0.convertMode = next }
+        contentRevision += 1
+        showToast(next.toastMessage)
+        if speechManager.isPlaying {
+            let currentBlk = ttsHighlightBlockIndex >= 0 ? ttsHighlightBlockIndex : 0
+            startTTS(fromBlockIndex: currentBlk)
+        }
+    }
+
+    func toggleHostAutoEnter() async {
+        guard let host = activeChapter?.host, !host.isEmpty else { return }
+        let next = !isCurrentHostAutoEnter
+        await database.setAutoEnter(host: host, enabled: next)
+        isCurrentHostAutoEnter = next
+        showToast(next ? "已开启 \(host) 自动进入小说模式" : "已取消 \(host) 自动进入")
+    }
+
+    func applyCustomFilters(_ rawText: String) async {
+        let rules = rawText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        settingsStore.update { $0.customFilters = rules }
+        let regexes = NovelExtractor.compileCustomFilters(rules)
+        chapters = chapters.map { chap in
+            var copy = chap
+            copy.blocks = chap.blocks.filter { block in
+                guard case .text(let line) = block else { return true }
+                return !NovelExtractor.isNoiseParagraph(line, customRegexes: regexes)
+            }
+            return copy
+        }
+        memoryCache.removeAll()
+        for chap in chapters {
+            storeInMemory(chap)
+        }
+        contentRevision += 1
+        showToast("已保存并应用 \(rules.count) 条净化规则")
+    }
+
+    func bumpContentRevision() {
+        contentRevision += 1
+    }
+
+    // MARK: - 目录与缓存统计
+
+    func loadTocIfNeeded(forceRefresh: Bool = false) async {
+        let url = effectiveTocURL
+        guard !url.isEmpty else { return }
+        if !forceRefresh && tocLoadedURL == url && !tocItems.isEmpty {
+            await refreshCacheStats()
+            return
+        }
+        isTocLoading = true
+        defer { isTocLoading = false }
+
+        if !forceRefresh {
+            let cached = await database.loadToc(tocURL: url)
+            if !cached.isEmpty {
+                tocItems = cached
+                tocLoadedURL = url
+            }
+        }
+
+        do {
+            let fetched = try await WebPageFetcher.shared.fetchToc(
+                urlString: url,
+                fallbackCharset: activeChapter?.charset
+            )
+            if !fetched.isEmpty {
+                tocItems = fetched
+                tocLoadedURL = url
+                await database.saveToc(tocURL: url, items: fetched)
+            }
+        } catch {
+            if tocItems.isEmpty {
+                showToast("目录抓取失败：\(error.localizedDescription)")
+            }
+        }
+        await refreshCacheStats()
+    }
+
+    func refreshCacheStats() async {
+        let bID = activeChapter.map(resolvedBookID(for:)) ?? bookID
+        guard !bID.isEmpty else { return }
+        cachedChapterURLs = await database.cachedURLs(forBookID: bID)
+        bookCachedCount = cachedChapterURLs.count
+    }
+
+    func startBatchCache(count: Int) {
+        guard let chap = activeChapter else { return }
+        let bID = resolvedBookID(for: chap)
+        cacheService.startBatchDownload(
+            bookID: bID,
+            bookTitle: displayBookTitle,
+            currentChapterURL: chap.url,
+            tocURL: effectiveTocURL,
+            fallbackNextURL: chap.nextURL,
+            count: count,
+            customFilters: settingsStore.settings.customFilters
+        )
+        showToast("开始后台缓存后续 \(count) 章")
+    }
+
+    func clearCurrentBookCache() async {
+        let bID = activeChapter.map(resolvedBookID(for:)) ?? bookID
+        await database.clearCachedChapters(bookID: bID)
+        memoryCache.removeAll()
+        await refreshCacheStats()
+        showToast("已清理本书离线缓存")
+    }
+
+    // MARK: - 自动滚屏
+
+    func toggleAutoScroll() {
+        if isAutoScrolling {
+            isAutoScrolling = false
+        } else {
+            if settingsStore.settings.pageMode == .paged {
+                switchPageMode(to: .scroll)
+            }
+            isAutoScrolling = true
+            dismissHUDAndPanels()
+        }
+    }
+
+    func adjustAutoScrollSpeed(delta: Double) {
+        settingsStore.update {
+            $0.autoScrollSpeed = max(15, min(140, $0.autoScrollSpeed + delta))
+        }
+    }
+
+    // MARK: - 后台锁屏听书
+
+    private func bindSpeechCallbacks() {
+        speechManager.onParagraphChanged = { [weak self] chapterURL, paraIdx in
+            guard let self else { return }
+            if paraIdx < 0 || paraIdx >= self.ttsBlockIndexMap.count {
+                self.ttsHighlightChapterURL = ""
+                self.ttsHighlightBlockIndex = -1
+            } else {
+                self.ttsHighlightChapterURL = chapterURL
+                self.ttsHighlightBlockIndex = self.ttsBlockIndexMap[paraIdx]
+            }
+        }
+        speechManager.onChapterFinished = { [weak self] in
+            guard let self, !self.isClosed else { return }
+            if let next = self.activeChapter?.nextURL, !next.isEmpty {
+                await self.jumpToChapter(url: next, initialRatio: 0, autoStartTTS: true)
+            } else {
+                self.speechManager.stop()
+                self.updateVolumeKeyActivation()
+                self.showToast("本章朗读完毕")
+            }
+        }
+        speechManager.onNextChapterCommand = { [weak self] in
+            await self?.goNextChapter(autoStartTTS: true)
+        }
+        speechManager.onPrevChapterCommand = { [weak self] in
+            await self?.goPrevChapter(toLastPage: false, autoStartTTS: true)
+        }
+    }
+
+    private func bindVolumeButtons() {
+        volumeHandler.onVolumeUp = { [weak self] in
+            self?.turnToPrevPage()
+        }
+        volumeHandler.onVolumeDown = { [weak self] in
+            self?.turnToNextPage()
+        }
+    }
+
+    func startTTS(fromBlockIndex startBlock: Int = 0) {
+        guard let chap = activeChapter else { return }
+        var texts: [String] = []
+        var mapping: [Int] = []
+        for (idx, block) in chap.blocks.enumerated() {
+            if case .text(let raw) = block {
+                let converted = tr(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !converted.isEmpty {
+                    texts.append(converted)
+                    mapping.append(idx)
+                }
+            }
+        }
+        guard !texts.isEmpty else {
+            showToast("当前章节没有可朗读的文字")
+            return
+        }
+        ttsBlockIndexMap = mapping
+        let mappedStart = mapping.firstIndex(where: { $0 >= startBlock }) ?? 0
+        isAutoScrolling = false
+        speechManager.start(
+            chapterURL: chap.url,
+            bookTitle: displayBookTitle,
+            chapterTitle: displayChapterTitle,
+            paragraphs: texts,
+            startIndex: mappedStart,
+            rate: settingsStore.settings.ttsRate,
+            voiceIdentifier: settingsStore.settings.ttsVoiceIdentifier
+        )
+        updateVolumeKeyActivation()
+    }
+
+    func stopTTS() {
+        speechManager.stop()
+        ttsHighlightChapterURL = ""
+        ttsHighlightBlockIndex = -1
+        updateVolumeKeyActivation()
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+}

@@ -1,0 +1,11 @@
+# Generated Xcode project & build artifacts
+QingYue.xcodeproj/
+.build/
+.swiftpm/
+build/
+dist/
+DerivedData/
+*.ipa
+*.xcarchive
+*.xcuserstate
+.DS_Store

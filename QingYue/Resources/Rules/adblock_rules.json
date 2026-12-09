@@ -1,0 +1,56 @@
+[
+  {
+    "trigger": {
+      "url-filter": ".*",
+      "if-domain": [
+        "*doubleclick.net",
+        "*googlesyndication.com",
+        "*googleadservices.com",
+        "*googletagservices.com",
+        "*adservice.google.com",
+        "*pos.baidu.com",
+        "*cpro.baidu.com",
+        "*dup.baidustatic.com",
+        "*hm.baidu.com",
+        "*tanx.com",
+        "*alimama.com",
+        "*cnzz.com",
+        "*umeng.com",
+        "*51.la",
+        "*51yes.com",
+        "*popads.net",
+        "*popcash.net",
+        "*propellerads.com",
+        "*exoclick.com",
+        "*adsterra.com",
+        "*outbrain.com",
+        "*taboola.com",
+        "*mgid.com",
+        "*scorecardresearch.com"
+      ],
+      "load-type": ["third-party"]
+    },
+    "action": {
+      "type": "block"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": "^https?://[^/]+/(ads|adserver|adsystem|popunder|banner_ad|ggad)/",
+      "resource-type": ["script", "image", "raw", "popup"],
+      "load-type": ["third-party"]
+    },
+    "action": {
+      "type": "block"
+    }
+  },
+  {
+    "trigger": {
+      "url-filter": ".*"
+    },
+    "action": {
+      "type": "css-display-none",
+      "selector": "ins.adsbygoogle, [id^='google_ads_iframe'], [id^='div-gpt-ad-'], .adsbygoogle, .google-auto-placed, #BAIDU_SSP__wrapper, .qy-blocked-ad"
+    }
+  }
+]

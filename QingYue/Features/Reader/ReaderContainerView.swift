@@ -1,0 +1,353 @@
+import Combine
+import SwiftUI
+import UIKit
+
+struct ReaderContainerView: View {
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var cacheService: OfflineCacheService
+    @EnvironmentObject private var speechManager: SpeechManager
+
+    @StateObject private var viewModel: ReaderViewModel
+    let systemIsDark: Bool
+    let onExit: (NovelChapter?) -> Void
+    let onOpenSourceURL: (String) -> Void
+
+    @State private var clockText: String = Self.formatClock(Date())
+    private let clockTimer = Timer.publish(every: 20, on: .main, in: .common).autoconnect()
+
+    init(
+        payload: ReaderLaunchPayload,
+        systemIsDark: Bool,
+        onExit: @escaping (NovelChapter?) -> Void,
+        onOpenSourceURL: @escaping (String) -> Void
+    ) {
+        _viewModel = StateObject(wrappedValue: ReaderViewModel(payload: payload))
+        self.systemIsDark = systemIsDark
+        self.onExit = onExit
+        self.onOpenSourceURL = onOpenSourceURL
+    }
+
+    private var theme: ReaderTheme {
+        settingsStore.settings.resolvedTheme(systemIsDark: systemIsDark)
+    }
+
+    var body: some View {
+        ZStack {
+            theme.backgroundColor
+                .ignoresSafeArea()
+
+            // 主阅读区域
+            if viewModel.isInitialLoading {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(theme.accentColor)
+                        .scaleEffect(1.1)
+                    Text("正在解析正文并转为\(settingsStore.settings.convertMode.shortLabel)…")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.mutedColor)
+                }
+            } else if let error = viewModel.errorMessage, viewModel.chapters.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(theme.mutedColor)
+                    Text("章节加载失败")
+                        .font(.headline)
+                        .foregroundStyle(theme.titleColor)
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(theme.mutedColor)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                    HStack(spacing: 12) {
+                        Button("重试") {
+                            viewModel.retryInitialLoad()
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 9)
+                        .background(theme.accentColor, in: Capsule())
+                        .foregroundStyle(.white)
+
+                        Button("返回") {
+                            let cur = viewModel.activeChapter
+                            viewModel.cleanupOnExit()
+                            onExit(cur)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 9)
+                        .background(theme.cardColor, in: Capsule())
+                        .foregroundStyle(theme.titleColor)
+                    }
+                }
+            } else if settingsStore.settings.pageMode == .paged, let active = viewModel.activeChapter {
+                PagedReaderView(
+                    chapter: active,
+                    settings: settingsStore.settings,
+                    theme: theme,
+                    isHUDOpen: viewModel.isHUDOpen,
+                    commandToken: viewModel.pagedCommandToken,
+                    requestedPageIndex: viewModel.pagedPageIndex,
+                    animateCommand: viewModel.pagedAnimateNextCommand,
+                    contentRevision: viewModel.contentRevision,
+                    ttsHighlightBlockIndex: NovelExtractor.isSameURL(viewModel.ttsHighlightChapterURL, active.url)
+                        ? viewModel.ttsHighlightBlockIndex : -1,
+                    consumeTargetRatio: { viewModel.consumePagedTargetRatio() },
+                    onPageStateChanged: { idx, count in
+                        viewModel.updatePagedState(pageIndex: idx, pageCount: count)
+                    },
+                    onTapCenter: { viewModel.toggleHUD() },
+                    onDismissHUD: { viewModel.dismissHUDAndPanels() },
+                    onRequestNextChapter: { Task { await viewModel.goNextChapter() } },
+                    onRequestPrevChapter: { Task { await viewModel.goPrevChapter(toLastPage: true) } }
+                )
+                .ignoresSafeArea()
+            } else {
+                ScrollReaderView(
+                    chapters: viewModel.chapters,
+                    settings: settingsStore.settings,
+                    theme: theme,
+                    isLoadingPrev: viewModel.isLoadingPrev,
+                    isLoadingNext: viewModel.isLoadingNext,
+                    isAutoScrolling: viewModel.isAutoScrolling,
+                    resetToken: viewModel.scrollResetToken,
+                    pendingScrollRatio: viewModel.pendingScrollRatio,
+                    contentRevision: viewModel.contentRevision,
+                    ttsHighlightChapterURL: viewModel.ttsHighlightChapterURL,
+                    ttsHighlightBlockIndex: viewModel.ttsHighlightBlockIndex,
+                    onTapCanvas: { viewModel.toggleHUD() },
+                    onUserBeginDrag: {
+                        if viewModel.isHUDOpen {
+                            viewModel.dismissHUDAndPanels()
+                        }
+                    },
+                    onScrollSpy: { url, ratio in
+                        viewModel.handleScrollSpy(chapterURL: url, ratio: ratio)
+                    },
+                    onClearPendingRatio: { viewModel.clearPendingScrollRatio() },
+                    onNeedAppendNext: { Task { await viewModel.appendNextChapterInScroll() } },
+                    onRequestLoadPrev: { Task { await viewModel.prependPrevChapterInScroll() } },
+                    onOpenToc: {
+                        viewModel.isHUDOpen = true
+                        viewModel.openPanel(.toc)
+                    }
+                )
+                .ignoresSafeArea()
+            }
+
+            // 底部常驻极简状态栏（完美避让 Home Indicator）
+            if settingsStore.settings.showStatusBar && !viewModel.isInitialLoading && viewModel.activeChapter != nil {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        Text(viewModel.displayChapterTitle)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(viewModel.progressLabel)
+                            .monospacedDigit()
+                        Text(clockText)
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.mutedColor)
+                    .padding(.horizontal, CGFloat(settingsStore.settings.paddingX))
+                    .padding(.top, 4)
+                    .padding(.bottom, 4)
+                    .background(
+                        LinearGradient(
+                            colors: [theme.backgroundColor.opacity(0), theme.backgroundColor.opacity(0.92)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                    )
+                }
+                .allowsHitTesting(false)
+            }
+
+            // 自动滚屏 / 听书浮动胶囊控制条
+            if (viewModel.isAutoScrolling || speechManager.isActive) && !viewModel.isHUDOpen {
+                VStack {
+                    Spacer()
+                    floatingControlPill
+                        .padding(.bottom, 28)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // 顶部与底部 HUD 栏
+            ReaderHUDOverlay(
+                viewModel: viewModel,
+                theme: theme,
+                onExit: {
+                    let cur = viewModel.activeChapter
+                    viewModel.cleanupOnExit()
+                    onExit(cur)
+                },
+                onOpenSource: {
+                    guard let url = viewModel.activeChapter?.url else { return }
+                    viewModel.cleanupOnExit()
+                    onOpenSourceURL(url)
+                }
+            )
+
+            // 弹出抽屉与面板遮罩
+            if viewModel.activePanel != nil {
+                Color.black.opacity(0.38)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        viewModel.activePanel = nil
+                    }
+                    .transition(.opacity)
+            }
+
+            // 左侧目录抽屉
+            if viewModel.activePanel == .toc {
+                HStack(spacing: 0) {
+                    TocDrawerView(viewModel: viewModel, theme: theme) {
+                        viewModel.activePanel = nil
+                    }
+                    .frame(width: min(UIScreen.main.bounds.width * 0.85, 370))
+                    Spacer(minLength: 0)
+                }
+                .transition(.move(edge: .leading))
+            }
+
+            // 底部面板 Sheet（外观 / 设置 / 听书滚屏 / 离线缓存）
+            if let panel = viewModel.activePanel, panel != .toc {
+                VStack {
+                    Spacer()
+                    bottomPanelContent(for: panel)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            theme.surfaceColor
+                                .clipShape(TopRoundedShape(radius: 22))
+                                .ignoresSafeArea(edges: .bottom)
+                                .shadow(color: .black.opacity(theme.isDark ? 0.55 : 0.18), radius: 22, y: -4)
+                        )
+                }
+                .transition(.move(edge: .bottom))
+            }
+
+            // 顶部轻提示 Toast
+            if let toast = viewModel.toastMessage {
+                VStack {
+                    Text(toast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color.black.opacity(0.86), in: Capsule())
+                        .padding(.top, 52)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // 深夜低亮度柔光护眼遮罩（覆盖灵动岛与底部安全区且完全透传手势）
+            if settingsStore.settings.dimmerOpacity > 0.005 {
+                Color.black
+                    .opacity(settingsStore.settings.dimmerOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: viewModel.activePanel)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        .preferredColorScheme(theme.colorScheme)
+        .statusBarHidden(!viewModel.isHUDOpen && viewModel.activePanel == nil)
+        .task {
+            await viewModel.start()
+        }
+        .onReceive(clockTimer) { date in
+            clockText = Self.formatClock(date)
+        }
+        .onChange(of: speechManager.isActive) { _ in
+            viewModel.updateVolumeKeyActivation()
+        }
+    }
+
+    @ViewBuilder
+    private func bottomPanelContent(for panel: ReaderPanel) -> some View {
+        switch panel {
+        case .theme:
+            ThemeSheetView(theme: theme) {
+                viewModel.activePanel = nil
+            }
+        case .settings:
+            ReaderSettingsSheetView(viewModel: viewModel, theme: theme) {
+                viewModel.activePanel = nil
+            }
+        case .autoTTS:
+            AutoReadTTSSheetView(viewModel: viewModel, theme: theme) {
+                viewModel.activePanel = nil
+            }
+        case .cache:
+            OfflineDownloadSheetView(viewModel: viewModel, theme: theme) {
+                viewModel.activePanel = nil
+            }
+        case .toc:
+            EmptyView()
+        }
+    }
+
+    private var floatingControlPill: some View {
+        HStack(spacing: 10) {
+            if viewModel.isAutoScrolling {
+                Text("自动滚屏")
+                    .font(.caption.weight(.medium))
+                pillMiniButton("慢") { viewModel.adjustAutoScrollSpeed(delta: -10) }
+                Text("\(Int(settingsStore.settings.autoScrollSpeed))")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .frame(minWidth: 26)
+                pillMiniButton("快") { viewModel.adjustAutoScrollSpeed(delta: 10) }
+                pillMiniButton("暂停", accent: true) { viewModel.toggleAutoScroll() }
+            } else if speechManager.isActive {
+                Image(systemName: speechManager.isPlaying ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.caption)
+                    .foregroundStyle(theme.accentColor)
+                Text(String(format: "%.2fx", settingsStore.settings.ttsRate))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                pillMiniButton(speechManager.isPlaying ? "暂停" : "继续", accent: true) {
+                    speechManager.togglePlayPause()
+                }
+                pillMiniButton("停止") {
+                    viewModel.stopTTS()
+                }
+            }
+        }
+        .foregroundStyle(theme.titleColor)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(theme.surfaceColor.opacity(0.95), in: Capsule())
+        .overlay(Capsule().stroke(theme.borderColor, lineWidth: 0.8))
+        .shadow(color: .black.opacity(theme.isDark ? 0.5 : 0.16), radius: 14, y: 4)
+    }
+
+    private func pillMiniButton(_ title: String, accent: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(accent ? theme.accentColor : theme.mutedColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(accent ? theme.accentSoftColor : theme.cardColor, in: Capsule())
+    }
+
+    private static func formatClock(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+private struct TopRoundedShape: Shape {
+    let radius: CGFloat
+    func path(in rect: CGRect) -> Path {
+        let bezier = UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: [.topLeft, .topRight],
+            cornerRadii: CGSize(width: radius, height: radius)
+        )
+        return Path(bezier.cgPath)
+    }
+}
