@@ -11,6 +11,8 @@ struct BookshelfView: View {
 
     @State private var showClearAllConfirm = false
     @State private var bookPendingDelete: BookRecord?
+    @State private var bookPendingRename: BookRecord?
+    @State private var renameDraft: String = ""
 
     var body: some View {
         NavigationStack {
@@ -28,8 +30,18 @@ struct BookshelfView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let toast = viewModel.statusToast {
+                    Text(toast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color.black.opacity(0.84), in: Capsule())
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .animation(.easeInOut(duration: 0.22), value: viewModel.statusToast)
             .navigationTitle("清阅书架")
             .searchable(text: $viewModel.searchText, prompt: "搜索书名、章节或站点")
             .toolbar {
@@ -39,22 +51,54 @@ struct BookshelfView: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        Text("已离线缓存共 \(viewModel.totalCachedCount) 章")
-                        Divider()
-                        Button(role: .destructive) {
-                            showClearAllConfirm = true
-                        } label: {
-                            Label("清空全部离线缓存", systemImage: "trash")
+                    HStack(spacing: 12) {
+                        if viewModel.isCheckingUpdates {
+                            ProgressView()
+                                .scaleEffect(0.85)
                         }
-                        .disabled(viewModel.totalCachedCount == 0)
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Menu {
+                            Button {
+                                Task { await viewModel.checkUpdates() }
+                            } label: {
+                                Label("检查追更新章节", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .disabled(viewModel.isCheckingUpdates || viewModel.books.isEmpty)
+                            Divider()
+                            Text("已离线缓存共 \(viewModel.totalCachedCount) 章")
+                            Divider()
+                            Button(role: .destructive) {
+                                showClearAllConfirm = true
+                            } label: {
+                                Label("清空全部离线缓存", systemImage: "trash")
+                            }
+                            .disabled(viewModel.totalCachedCount == 0)
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
                     }
                 }
             }
             .refreshable {
-                await viewModel.reload()
+                await viewModel.checkUpdates()
+            }
+            .alert(
+                "重命名书名",
+                isPresented: Binding(
+                    get: { bookPendingRename != nil },
+                    set: { if !$0 { bookPendingRename = nil } }
+                )
+            ) {
+                TextField("输入新书名", text: $renameDraft)
+                Button("取消", role: .cancel) { bookPendingRename = nil }
+                Button("保存") {
+                    if let book = bookPendingRename {
+                        let newName = renameDraft
+                        Task { await viewModel.renameBook(book, newTitle: newName) }
+                    }
+                    bookPendingRename = nil
+                }
+            } message: {
+                Text("手动修改后的书名将保留，不会在下次阅读时被网页标题覆盖。")
             }
             .confirmationDialog("清空全部离线缓存？", isPresented: $showClearAllConfirm, titleVisibility: .visible) {
                 Button("清空 \(viewModel.totalCachedCount) 章缓存", role: .destructive) {
@@ -148,6 +192,12 @@ struct BookshelfView: View {
                     } label: {
                         Label(book.isPinned ? "取消置顶" : "置顶本书", systemImage: book.isPinned ? "pin.slash" : "pin")
                     }
+                    Button {
+                        renameDraft = book.title
+                        bookPendingRename = book
+                    } label: {
+                        Label("重命名书名", systemImage: "pencil")
+                    }
                     Divider()
                     Button {
                         cacheService.startBatchDownload(
@@ -172,6 +222,30 @@ struct BookshelfView: View {
                         )
                     } label: {
                         Label("缓存后续 50 章", systemImage: "arrow.down.circle.fill")
+                    }
+                    Button {
+                        cacheService.startBatchDownload(
+                            bookID: book.id,
+                            bookTitle: book.title,
+                            currentChapterURL: book.lastChapterURL,
+                            tocURL: book.tocURL,
+                            count: 100,
+                            customFilters: settingsStore.settings.customFilters
+                        )
+                    } label: {
+                        Label("缓存后续 100 章", systemImage: "tray.and.arrow.down")
+                    }
+                    Button {
+                        cacheService.startBatchDownload(
+                            bookID: book.id,
+                            bookTitle: book.title,
+                            currentChapterURL: book.lastChapterURL,
+                            tocURL: book.tocURL,
+                            count: OfflineCacheService.cacheAllCount,
+                            customFilters: settingsStore.settings.customFilters
+                        )
+                    } label: {
+                        Label("缓存后面全部", systemImage: "tray.and.arrow.down.fill")
                     }
                     if book.cachedChapterCount > 0 {
                         Button {
@@ -295,11 +369,25 @@ private struct BookRowView: View {
                     Text(book.title)
                         .font(.headline)
                         .lineLimit(1)
+                    if book.unreadChapterCount > 0 {
+                        Text("更新 \(book.unreadChapterCount) 章")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.red)
+                    }
                 }
                 Text(book.lastChapterTitle.isEmpty ? book.sourceHost : book.lastChapterTitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if book.unreadChapterCount > 0 && !book.latestChapterTitle.isEmpty {
+                    Text("最新：\(book.latestChapterTitle)")
+                        .font(.caption)
+                        .foregroundStyle(Color(hex: 0xC06A22))
+                        .lineLimit(1)
+                }
                 HStack(spacing: 8) {
                     Text(book.sourceHost)
                         .font(.caption2)

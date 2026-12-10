@@ -1,10 +1,12 @@
 import Combine
 import Foundation
 
-/// 章节内存/SQLite 协调缓存、后台静默预加载（后续 2 章）与一键批量离线缓存（20 / 50 章）
+/// 章节内存/SQLite 协调缓存、后台静默预加载（后续 2 章）与一键批量离线缓存（20 / 50 / 100 / 全部）
 @MainActor
 public final class OfflineCacheService: ObservableObject {
     public static let shared = OfflineCacheService()
+    /// 传入 `count <= 0` 表示缓存后续全部未读章节
+    public static let cacheAllCount: Int = 0
 
     @Published public private(set) var progress: OfflineCacheProgress?
     @Published public private(set) var lastFinishedMessage: String?
@@ -111,7 +113,7 @@ public final class OfflineCacheService: ObservableObject {
         lastFinishedMessage = nil
     }
 
-    /// 一键批量缓存后续 N 章（20 / 50 章）：
+    /// 一键批量缓存后续 N 章（20 / 50 / 100 / 全部[count <= 0]）：
     /// 优先沿目录列表定位当前章向后抓取；若站点无目录链接，则自动顺着 nextURL 链顺序抓取。
     public func startBatchDownload(
         bookID: String,
@@ -125,12 +127,13 @@ public final class OfflineCacheService: ObservableObject {
         batchTask?.cancel()
         lastFinishedMessage = nil
 
-        let targetCount = max(1, count)
+        let isCacheAll = count <= 0
+        let targetCount = isCacheAll ? 500 : max(1, count)
         progress = OfflineCacheProgress(
             bookID: bookID,
             bookTitle: bookTitle,
-            total: targetCount,
-            currentTitle: "正在准备章节队列…",
+            total: isCacheAll ? 1 : targetCount,
+            currentTitle: isCacheAll ? "正在读取完整目录…" : "正在准备章节队列…",
             isRunning: true
         )
 
@@ -138,9 +141,10 @@ public final class OfflineCacheService: ObservableObject {
             guard let self else { return }
 
             var tocTargets: [TocItem] = []
+            var reachedLatestInToc = false
             if !tocURL.isEmpty {
                 var toc = await self.database.loadToc(tocURL: tocURL)
-                if toc.isEmpty {
+                if toc.isEmpty || isCacheAll {
                     if let fetched = try? await self.fetcher.fetchToc(urlString: tocURL), !fetched.isEmpty {
                         toc = fetched
                         await self.database.saveToc(tocURL: tocURL, items: fetched)
@@ -149,12 +153,32 @@ public final class OfflineCacheService: ObservableObject {
                 if !toc.isEmpty {
                     if let currentIdx = toc.firstIndex(where: { NovelExtractor.isSameURL($0.url, currentChapterURL) }) {
                         let start = min(toc.count, currentIdx + 1)
-                        let end = min(toc.count, start + targetCount)
-                        tocTargets = Array(toc[start..<end])
+                        let end = isCacheAll ? toc.count : min(toc.count, start + targetCount)
+                        if start < end {
+                            tocTargets = Array(toc[start..<end])
+                        } else {
+                            reachedLatestInToc = true
+                        }
                     } else {
-                        tocTargets = Array(toc.prefix(targetCount))
+                        tocTargets = isCacheAll ? toc : Array(toc.prefix(targetCount))
                     }
                 }
+            }
+
+            if reachedLatestInToc {
+                if !Task.isCancelled {
+                    self.progress = OfflineCacheProgress(
+                        bookID: bookID,
+                        bookTitle: bookTitle,
+                        total: 0,
+                        completed: 0,
+                        currentTitle: "已是当前最新章节，暂无后续章节可缓存",
+                        isRunning: false
+                    )
+                    self.lastFinishedMessage = "《\(bookTitle)》已是当前最新章节，暂无后续章节可缓存"
+                }
+                self.batchTask = nil
+                return
             }
 
             if !tocTargets.isEmpty {

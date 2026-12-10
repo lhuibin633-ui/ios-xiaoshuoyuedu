@@ -8,12 +8,10 @@ struct ReaderContainerView: View {
     @EnvironmentObject private var speechManager: SpeechManager
 
     @StateObject private var viewModel: ReaderViewModel
+    @StateObject private var batteryMonitor = BatteryMonitor()
     let systemIsDark: Bool
     let onExit: (NovelChapter?) -> Void
     let onOpenSourceURL: (String) -> Void
-
-    @State private var clockText: String = Self.formatClock(Date())
-    private let clockTimer = Timer.publish(every: 20, on: .main, in: .common).autoconnect()
 
     init(
         payload: ReaderLaunchPayload,
@@ -36,132 +34,118 @@ struct ReaderContainerView: View {
             theme.backgroundColor
                 .ignoresSafeArea()
 
-            // 主阅读区域
-            if viewModel.isInitialLoading {
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .tint(theme.accentColor)
-                        .scaleEffect(1.1)
-                    Text("正在解析正文并转为\(settingsStore.settings.convertMode.shortLabel)…")
-                        .font(.subheadline)
-                        .foregroundStyle(theme.mutedColor)
+            // 主阅读区域：顶端状态栏与正文严格分栏布局，杜绝任何内容重叠
+            VStack(spacing: 0) {
+                if settingsStore.settings.showStatusBar && !viewModel.isInitialLoading && viewModel.activeChapter != nil {
+                    topStatusBar
                 }
-            } else if let error = viewModel.errorMessage, viewModel.chapters.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .font(.largeTitle)
-                        .foregroundStyle(theme.mutedColor)
-                    Text("章节加载失败")
-                        .font(.headline)
-                        .foregroundStyle(theme.titleColor)
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundStyle(theme.mutedColor)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                    HStack(spacing: 12) {
-                        Button("重试") {
-                            viewModel.retryInitialLoad()
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 9)
-                        .background(theme.accentColor, in: Capsule())
-                        .foregroundStyle(.white)
 
-                        Button("返回") {
-                            let cur = viewModel.activeChapter
-                            viewModel.cleanupOnExit()
-                            onExit(cur)
+                Group {
+                    if viewModel.isInitialLoading {
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                                .scaleEffect(1.1)
+                            Text("正在解析正文并转为\(settingsStore.settings.convertMode.shortLabel)…")
+                                .font(.subheadline)
+                                .foregroundStyle(theme.mutedColor)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 9)
-                        .background(theme.cardColor, in: Capsule())
-                        .foregroundStyle(theme.titleColor)
-                    }
-                }
-            } else if settingsStore.settings.pageMode == .paged, let active = viewModel.activeChapter {
-                PagedReaderView(
-                    chapter: active,
-                    settings: settingsStore.settings,
-                    theme: theme,
-                    isHUDOpen: viewModel.isHUDOpen,
-                    commandToken: viewModel.pagedCommandToken,
-                    requestedPageIndex: viewModel.pagedPageIndex,
-                    animateCommand: viewModel.pagedAnimateNextCommand,
-                    contentRevision: viewModel.contentRevision,
-                    ttsHighlightBlockIndex: NovelExtractor.isSameURL(viewModel.ttsHighlightChapterURL, active.url)
-                        ? viewModel.ttsHighlightBlockIndex : -1,
-                    consumeTargetRatio: { viewModel.consumePagedTargetRatio() },
-                    onPageStateChanged: { idx, count in
-                        viewModel.updatePagedState(pageIndex: idx, pageCount: count)
-                    },
-                    onTapCenter: { viewModel.toggleHUD() },
-                    onDismissHUD: { viewModel.dismissHUDAndPanels() },
-                    onRequestNextChapter: { Task { await viewModel.goNextChapter() } },
-                    onRequestPrevChapter: { Task { await viewModel.goPrevChapter(toLastPage: true) } }
-                )
-                .ignoresSafeArea()
-            } else {
-                ScrollReaderView(
-                    chapters: viewModel.chapters,
-                    settings: settingsStore.settings,
-                    theme: theme,
-                    isLoadingPrev: viewModel.isLoadingPrev,
-                    isLoadingNext: viewModel.isLoadingNext,
-                    isAutoScrolling: viewModel.isAutoScrolling,
-                    resetToken: viewModel.scrollResetToken,
-                    pendingScrollRatio: viewModel.pendingScrollRatio,
-                    contentRevision: viewModel.contentRevision,
-                    ttsHighlightChapterURL: viewModel.ttsHighlightChapterURL,
-                    ttsHighlightBlockIndex: viewModel.ttsHighlightBlockIndex,
-                    onTapCanvas: { viewModel.toggleHUD() },
-                    onUserBeginDrag: {
-                        if viewModel.isHUDOpen {
-                            viewModel.dismissHUDAndPanels()
-                        }
-                    },
-                    onScrollSpy: { url, ratio in
-                        viewModel.handleScrollSpy(chapterURL: url, ratio: ratio)
-                    },
-                    onClearPendingRatio: { viewModel.clearPendingScrollRatio() },
-                    onNeedAppendNext: { Task { await viewModel.appendNextChapterInScroll() } },
-                    onRequestLoadPrev: { Task { await viewModel.prependPrevChapterInScroll() } },
-                    onOpenToc: {
-                        viewModel.isHUDOpen = true
-                        viewModel.openPanel(.toc)
-                    }
-                )
-                .ignoresSafeArea()
-            }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let error = viewModel.errorMessage, viewModel.chapters.isEmpty {
+                        VStack(spacing: 14) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(theme.mutedColor)
+                            Text("章节加载失败")
+                                .font(.headline)
+                                .foregroundStyle(theme.titleColor)
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(theme.mutedColor)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
+                            HStack(spacing: 12) {
+                                Button("重试") {
+                                    viewModel.retryInitialLoad()
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 9)
+                                .background(theme.accentColor, in: Capsule())
+                                .foregroundStyle(.white)
 
-            // 底部常驻极简状态栏（完美避让 Home Indicator）
-            if settingsStore.settings.showStatusBar && !viewModel.isInitialLoading && viewModel.activeChapter != nil {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 12) {
-                        Text(viewModel.displayChapterTitle)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(viewModel.progressLabel)
-                            .monospacedDigit()
-                        Text(clockText)
-                            .monospacedDigit()
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.mutedColor)
-                    .padding(.horizontal, CGFloat(settingsStore.settings.paddingX))
-                    .padding(.top, 4)
-                    .padding(.bottom, 4)
-                    .background(
-                        LinearGradient(
-                            colors: [theme.backgroundColor.opacity(0), theme.backgroundColor.opacity(0.92)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                                Button("返回") {
+                                    let cur = viewModel.activeChapter
+                                    UIApplication.shared.isIdleTimerDisabled = false
+                                    viewModel.cleanupOnExit()
+                                    onExit(cur)
+                                }
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 9)
+                                .background(theme.cardColor, in: Capsule())
+                                .foregroundStyle(theme.titleColor)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if settingsStore.settings.pageMode == .paged, let active = viewModel.activeChapter {
+                        PagedReaderView(
+                            chapter: active,
+                            settings: settingsStore.settings,
+                            theme: theme,
+                            isHUDOpen: viewModel.isHUDOpen,
+                            commandToken: viewModel.pagedCommandToken,
+                            requestedPageIndex: viewModel.pagedPageIndex,
+                            animateCommand: viewModel.pagedAnimateNextCommand,
+                            contentRevision: viewModel.contentRevision,
+                            ttsHighlightBlockIndex: NovelExtractor.isSameURL(viewModel.ttsHighlightChapterURL, active.url)
+                                ? viewModel.ttsHighlightBlockIndex : -1,
+                            consumeTargetRatio: { viewModel.consumePagedTargetRatio() },
+                            onPageStateChanged: { idx, count in
+                                viewModel.updatePagedState(pageIndex: idx, pageCount: count)
+                            },
+                            onTapCenter: { viewModel.toggleHUD() },
+                            onDismissHUD: { viewModel.dismissHUDAndPanels() },
+                            onRequestNextChapter: { Task { await viewModel.goNextChapter() } },
+                            onRequestPrevChapter: { Task { await viewModel.goPrevChapter(toLastPage: true) } }
                         )
                         .ignoresSafeArea(edges: .bottom)
-                    )
+                    } else {
+                        ScrollReaderView(
+                            chapters: viewModel.chapters,
+                            settings: settingsStore.settings,
+                            theme: theme,
+                            hasNextChapter: viewModel.hasNextChapterForLast,
+                            nextLoadFailed: viewModel.nextChapterLoadFailed,
+                            isLoadingPrev: viewModel.isLoadingPrev,
+                            isLoadingNext: viewModel.isLoadingNext,
+                            isAutoScrolling: viewModel.isAutoScrolling,
+                            resetToken: viewModel.scrollResetToken,
+                            pendingScrollRatio: viewModel.pendingScrollRatio,
+                            contentRevision: viewModel.contentRevision,
+                            ttsHighlightChapterURL: viewModel.ttsHighlightChapterURL,
+                            ttsHighlightBlockIndex: viewModel.ttsHighlightBlockIndex,
+                            onTapCanvas: { viewModel.toggleHUD() },
+                            onUserBeginDrag: {
+                                if viewModel.isHUDOpen {
+                                    viewModel.dismissHUDAndPanels()
+                                }
+                            },
+                            onScrollSpy: { url, ratio in
+                                viewModel.handleScrollSpy(chapterURL: url, ratio: ratio)
+                            },
+                            onClearPendingRatio: { viewModel.clearPendingScrollRatio() },
+                            onNeedAppendNext: { Task { await viewModel.appendNextChapterInScroll(userTriggeredRetry: false) } },
+                            onRetryAppendNext: { Task { await viewModel.appendNextChapterInScroll(userTriggeredRetry: true) } },
+                            onRequestLoadPrev: { Task { await viewModel.prependPrevChapterInScroll() } },
+                            onOpenToc: {
+                                viewModel.isHUDOpen = true
+                                viewModel.openPanel(.toc)
+                            }
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                    }
                 }
-                .allowsHitTesting(false)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             }
 
             // 自动滚屏 / 听书浮动胶囊控制条
@@ -180,11 +164,13 @@ struct ReaderContainerView: View {
                 theme: theme,
                 onExit: {
                     let cur = viewModel.activeChapter
+                    UIApplication.shared.isIdleTimerDisabled = false
                     viewModel.cleanupOnExit()
                     onExit(cur)
                 },
                 onOpenSource: {
                     guard let url = viewModel.activeChapter?.url else { return }
+                    UIApplication.shared.isIdleTimerDisabled = false
                     viewModel.cleanupOnExit()
                     onOpenSourceURL(url)
                 }
@@ -257,14 +243,57 @@ struct ReaderContainerView: View {
         .preferredColorScheme(theme.colorScheme)
         .statusBarHidden(!viewModel.isHUDOpen && viewModel.activePanel == nil)
         .task {
+            updateIdleTimer()
             await viewModel.start()
+            updateIdleTimer()
         }
-        .onReceive(clockTimer) { date in
-            clockText = Self.formatClock(date)
+        .onAppear {
+            batteryMonitor.start()
+            updateIdleTimer()
+        }
+        .onDisappear {
+            batteryMonitor.stop()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: settingsStore.settings.keepScreenOn) { _ in
+            updateIdleTimer()
+        }
+        .onChange(of: viewModel.isAutoScrolling) { _ in
+            updateIdleTimer()
         }
         .onChange(of: speechManager.isActive) { _ in
             viewModel.updateVolumeKeyActivation()
         }
+    }
+
+    private func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = settingsStore.settings.keepScreenOn || viewModel.isAutoScrolling
+    }
+
+    /// 顶端极简状态栏：仅展示当前章节名与设备电量，独立占位不与小说正文重叠
+    private var topStatusBar: some View {
+        HStack(spacing: 10) {
+            Text(viewModel.displayChapterTitle)
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(theme.mutedColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            HStack(spacing: 4) {
+                Image(systemName: batteryMonitor.symbolName)
+                    .font(.system(size: 12))
+                Text(batteryMonitor.levelText)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(batteryMonitor.isLow ? Color.red.opacity(0.85) : theme.mutedColor)
+        }
+        .padding(.horizontal, CGFloat(settingsStore.settings.paddingX))
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
+        .background(theme.backgroundColor)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -301,6 +330,11 @@ struct ReaderContainerView: View {
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .frame(minWidth: 26)
                 pillMiniButton("快") { viewModel.adjustAutoScrollSpeed(delta: 10) }
+                if let badge = viewModel.sleepTimerBadgeText {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.accentColor)
+                }
                 pillMiniButton("暂停", accent: true) { viewModel.toggleAutoScroll() }
             } else if speechManager.isActive {
                 Image(systemName: speechManager.isPlaying ? "speaker.wave.2.fill" : "speaker.slash.fill")
@@ -308,6 +342,11 @@ struct ReaderContainerView: View {
                     .foregroundStyle(theme.accentColor)
                 Text(String(format: "%.2fx", settingsStore.settings.ttsRate))
                     .font(.caption.weight(.semibold).monospacedDigit())
+                if let badge = viewModel.sleepTimerBadgeText {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.accentColor)
+                }
                 pillMiniButton(speechManager.isPlaying ? "暂停" : "继续", accent: true) {
                     speechManager.togglePlayPause()
                 }
@@ -332,11 +371,81 @@ struct ReaderContainerView: View {
             .padding(.vertical, 5)
             .background(accent ? theme.accentSoftColor : theme.cardColor, in: Capsule())
     }
+}
 
-    private static func formatClock(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+/// 实时监听 iPhone 电量与充电状态
+@MainActor
+private final class BatteryMonitor: ObservableObject {
+    @Published private(set) var level: Float = -1
+    @Published private(set) var state: UIDevice.BatteryState = .unknown
+
+    private var levelObserver: NSObjectProtocol?
+    private var stateObserver: NSObjectProtocol?
+
+    func start() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        refresh()
+        levelObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryLevelDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        stateObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    func stop() {
+        if let levelObserver { NotificationCenter.default.removeObserver(levelObserver) }
+        if let stateObserver { NotificationCenter.default.removeObserver(stateObserver) }
+        levelObserver = nil
+        stateObserver = nil
+    }
+
+    private func refresh() {
+        level = UIDevice.current.batteryLevel
+        state = UIDevice.current.batteryState
+    }
+
+    var percent: Int? {
+        guard level >= 0 else { return nil }
+        return max(0, min(100, Int((level * 100).rounded())))
+    }
+
+    var isCharging: Bool {
+        state == .charging || state == .full
+    }
+
+    var isLow: Bool {
+        guard let p = percent else { return false }
+        return !isCharging && p <= 20
+    }
+
+    var levelText: String {
+        if let p = percent {
+            return "\(p)%"
+        }
+        return "--%"
+    }
+
+    var symbolName: String {
+        if isCharging {
+            return "battery.100.bolt"
+        }
+        guard let p = percent else { return "battery.100" }
+        switch p {
+        case 88...100: return "battery.100"
+        case 63..<88: return "battery.75"
+        case 38..<63: return "battery.50"
+        case 13..<38: return "battery.25"
+        default: return "battery.0"
+        }
     }
 }
 

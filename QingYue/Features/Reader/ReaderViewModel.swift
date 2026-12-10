@@ -12,7 +12,37 @@ enum ReaderPanel: String, Identifiable {
     var id: String { rawValue }
 }
 
-/// 沉浸阅读器核心状态机：章节队列、分页拼接、预加载后 2 章、进度节流持久化、目录、自动滚屏、听书与音量键翻页
+enum SleepTimerOption: Equatable, Hashable, Identifiable {
+    case off
+    case minutes(Int)
+    case afterCurrentChapter
+
+    static let presets: [SleepTimerOption] = [
+        .off,
+        .minutes(15),
+        .minutes(30),
+        .minutes(60),
+        .afterCurrentChapter,
+    ]
+
+    var id: String {
+        switch self {
+        case .off: return "off"
+        case .minutes(let m): return "min_\(m)"
+        case .afterCurrentChapter: return "chapter"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .minutes(let m): return "\(m)分"
+        case .afterCurrentChapter: return "本章后"
+        }
+    }
+}
+
+/// 沉浸阅读器核心状态机：章节队列、分页拼接、预加载后 2 章、进度节流持久化、目录、自动滚屏、听书、定时关闭与音量键翻页
 @MainActor
 final class ReaderViewModel: ObservableObject {
     @Published private(set) var chapters: [NovelChapter] = []
@@ -21,6 +51,8 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isLoadingNext: Bool = false
     @Published private(set) var isLoadingPrev: Bool = false
+    @Published private(set) var isRefreshingChapter: Bool = false
+    @Published private(set) var nextChapterLoadFailed: Bool = false
 
     @Published var isHUDOpen: Bool = false
     @Published var activePanel: ReaderPanel?
@@ -31,6 +63,10 @@ final class ReaderViewModel: ObservableObject {
     @Published private(set) var pendingScrollRatio: Double?
     @Published var scrollProgressRatio: Double = 0
     @Published var isAutoScrolling: Bool = false
+
+    // 睡眠定时关闭（同时作用于听书与自动滚屏）
+    @Published private(set) var sleepTimerOption: SleepTimerOption = .off
+    @Published private(set) var sleepRemainingSeconds: Int = 0
 
     // 左右分页状态
     @Published var pagedPageIndex: Int = 0
@@ -71,6 +107,9 @@ final class ReaderViewModel: ObservableObject {
     private var ttsBlockIndexMap: [Int] = []
     private var saveProgressTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
+    private var preloadMemoryTask: Task<Void, Never>?
+    private var isNavigatingChapter = false
     private var isClosed = false
 
     init(
@@ -124,10 +163,65 @@ final class ReaderViewModel: ObservableObject {
     }
 
     var hudProgressLabel: String {
-        if settingsStore.settings.pageMode == .paged {
-            return progressLabel
+        let base = settingsStore.settings.pageMode == .paged ? progressLabel : "本章 \(progressLabel)"
+        if let idx = activeTocIndex, !tocItems.isEmpty {
+            return "第 \(idx + 1) / \(tocItems.count) 章 · \(base)"
         }
-        return "本章进度 \(progressLabel)"
+        return base
+    }
+
+    var activeTocIndex: Int? {
+        guard let url = activeChapter?.url, !tocItems.isEmpty else { return nil }
+        return tocItems.firstIndex(where: { NovelExtractor.isSameURL($0.url, url) })
+    }
+
+    var hasPrevChapterForActive: Bool {
+        guard let active = activeChapter else { return false }
+        return !resolvedPrevURL(for: active).isEmpty
+    }
+
+    var hasNextChapterForActive: Bool {
+        guard let active = activeChapter else { return false }
+        return !resolvedNextURL(for: active).isEmpty
+    }
+
+    var hasNextChapterForLast: Bool {
+        guard let last = chapters.last else { return false }
+        return !resolvedNextURL(for: last).isEmpty
+    }
+
+    var sleepTimerBadgeText: String? {
+        switch sleepTimerOption {
+        case .off:
+            return nil
+        case .afterCurrentChapter:
+            return "本章后停"
+        case .minutes:
+            guard sleepRemainingSeconds > 0 else { return nil }
+            let mins = sleepRemainingSeconds / 60
+            let secs = sleepRemainingSeconds % 60
+            return String(format: "%02d:%02d", mins, secs)
+        }
+    }
+
+    func resolvedNextURL(for chapter: NovelChapter) -> String {
+        if !chapter.nextURL.isEmpty { return chapter.nextURL }
+        guard !tocItems.isEmpty,
+              let idx = tocItems.firstIndex(where: { NovelExtractor.isSameURL($0.url, chapter.url) }),
+              idx + 1 < tocItems.count else {
+            return ""
+        }
+        return tocItems[idx + 1].url
+    }
+
+    func resolvedPrevURL(for chapter: NovelChapter) -> String {
+        if !chapter.prevURL.isEmpty { return chapter.prevURL }
+        guard !tocItems.isEmpty,
+              let idx = tocItems.firstIndex(where: { NovelExtractor.isSameURL($0.url, chapter.url) }),
+              idx > 0 else {
+            return ""
+        }
+        return tocItems[idx - 1].url
     }
 
     var filteredTocItems: [TocItem] {
@@ -203,12 +297,22 @@ final class ReaderViewModel: ObservableObject {
             }
         }
         await refreshCacheStats()
+        // 静默拉取目录，保障底部进度滑块、全书进度与目录兜底自动获取下一章可用
+        if !effectiveTocURL.isEmpty {
+            Task { [weak self] in
+                await self?.loadTocIfNeeded(silent: true)
+            }
+        }
     }
 
     func cleanupOnExit() {
         isClosed = true
         isAutoScrolling = false
         saveProgressTask?.cancel()
+        sleepTimerTask?.cancel()
+        preloadMemoryTask?.cancel()
+        sleepTimerOption = .off
+        sleepRemainingSeconds = 0
         saveProgressNow()
         volumeHandler.stop()
         speechManager.onParagraphChanged = nil
@@ -310,13 +414,21 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func jumpToChapter(url: String, initialRatio: Double = 0, autoStartTTS: Bool = false) async {
-        guard !url.isEmpty else { return }
+        guard !url.isEmpty, !isNavigatingChapter else { return }
+        isNavigatingChapter = true
+        defer { isNavigatingChapter = false }
+
         let wasSpeaking = autoStartTTS || speechManager.isPlaying
         if speechManager.isActive {
             speechManager.stop(deactivateSession: !wasSpeaking)
         }
         isAutoScrolling = false
-        showToast("正在加载章节…")
+        nextChapterLoadFailed = false
+
+        let key = NovelChapter.normalizeURLKey(url) ?? url
+        if memoryCache[key] == nil {
+            showToast("正在加载章节…")
+        }
 
         do {
             let nextChapter = try await fetchChapter(url: url, referer: activeChapter?.url)
@@ -347,6 +459,64 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
+    func jumpToTocIndex(_ index: Int) async {
+        guard index >= 0, index < tocItems.count else { return }
+        let target = tocItems[index]
+        if let cur = activeChapter, NovelExtractor.isSameURL(cur.url, target.url) { return }
+        await jumpToChapter(url: target.url, initialRatio: 0)
+    }
+
+    func jumpToPageIndex(_ index: Int) {
+        guard settingsStore.settings.pageMode == .paged else { return }
+        let clamped = max(0, min(index, max(0, pagedPageCount - 1)))
+        guard clamped != pagedPageIndex else { return }
+        pagedPageIndex = clamped
+        pagedAnimateNextCommand = false
+        pagedCommandToken += 1
+        scheduleSaveProgress()
+    }
+
+    /// 强制重新联网抓取当前章节（跳过本地缓存）
+    func refreshCurrentChapter() async {
+        guard !isRefreshingChapter, let cur = activeChapter else { return }
+        isRefreshingChapter = true
+        defer { isRefreshingChapter = false }
+        showToast("正在重新抓取本章…")
+
+        do {
+            let refreshed = try await fetchChapter(url: cur.url, referer: effectiveTocURL.isEmpty ? nil : effectiveTocURL, forceRefresh: true)
+            guard !isClosed else { return }
+            if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
+                chapters[idx] = refreshed
+            } else {
+                chapters = [refreshed]
+                activeChapterIndex = 0
+            }
+            nextChapterLoadFailed = false
+            contentRevision += 1
+            await recordBookAndHost(for: refreshed)
+            await refreshCacheStats()
+            showToast("已重新抓取：\(tr(refreshed.title))")
+        } catch {
+            showToast("重新抓取失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 提前将下一章拉入内存，保证左右分页滑到末页时无缝进入下一章
+    func preloadNextChapterIntoMemory() {
+        guard let active = activeChapter else { return }
+        let nextURL = resolvedNextURL(for: active)
+        guard !nextURL.isEmpty else { return }
+        let key = NovelChapter.normalizeURLKey(nextURL) ?? nextURL
+        if memoryCache[key] != nil { return }
+
+        preloadMemoryTask?.cancel()
+        preloadMemoryTask = Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.fetchChapter(url: nextURL, referer: active.url)
+        }
+    }
+
     private func recordBookAndHost(for chapter: NovelChapter) async {
         let bID = resolvedBookID(for: chapter)
         let titleSimplified = tr(chapter.bookTitle.isEmpty ? fallbackBookTitle : chapter.bookTitle)
@@ -360,10 +530,32 @@ final class ReaderViewModel: ObservableObject {
             lastChapterTitle: tr(chapter.title)
         )
         isCurrentHostAutoEnter = chapter.host.isEmpty ? false : await database.isAutoEnterEnabled(host: chapter.host)
+        await syncBookUnreadCount(for: chapter)
+    }
+
+    private func syncBookUnreadCount(for chapter: NovelChapter) async {
+        guard !tocItems.isEmpty,
+              let curIdx = tocItems.firstIndex(where: { NovelExtractor.isSameURL($0.url, chapter.url) }) else {
+            return
+        }
+        let unread = max(0, tocItems.count - 1 - curIdx)
+        let latest = tocItems.last.map { tr($0.title) } ?? ""
+        await database.updateBookTracking(
+            id: resolvedBookID(for: chapter),
+            latestChapterTitle: latest,
+            unreadCount: unread,
+            checkedAt: Date()
+        )
     }
 
     func goNextChapter(autoStartTTS: Bool = false) async {
-        guard let next = activeChapter?.nextURL, !next.isEmpty else {
+        guard let active = activeChapter else { return }
+        var next = resolvedNextURL(for: active)
+        if next.isEmpty && tocItems.isEmpty && !effectiveTocURL.isEmpty {
+            await loadTocIfNeeded(silent: true)
+            next = resolvedNextURL(for: active)
+        }
+        guard !next.isEmpty else {
             showToast("已是当前最新章节")
             return
         }
@@ -371,23 +563,39 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func goPrevChapter(toLastPage: Bool = false, autoStartTTS: Bool = false) async {
-        guard let prev = activeChapter?.prevURL, !prev.isEmpty else {
+        guard let active = activeChapter else { return }
+        var prev = resolvedPrevURL(for: active)
+        if prev.isEmpty && tocItems.isEmpty && !effectiveTocURL.isEmpty {
+            await loadTocIfNeeded(silent: true)
+            prev = resolvedPrevURL(for: active)
+        }
+        guard !prev.isEmpty else {
             showToast("已是第一章")
             return
         }
         await jumpToChapter(url: prev, initialRatio: toLastPage ? 1.0 : 0.0, autoStartTTS: autoStartTTS)
     }
 
-    /// 滚屏模式：触底无缝追加下一章（最多保留 10 章防止内存上涨）
-    func appendNextChapterInScroll() async {
-        guard !isLoadingNext, let last = chapters.last, !last.nextURL.isEmpty else { return }
-        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, last.nextURL) }) { return }
+    /// 滚屏模式：触底自动无缝追加下一章（支持目录兜底，最多保留 10 章防止内存上涨）
+    func appendNextChapterInScroll(userTriggeredRetry: Bool = false) async {
+        guard !isLoadingNext, let last = chapters.last else { return }
+        if nextChapterLoadFailed && !userTriggeredRetry { return }
+
+        var nextURL = resolvedNextURL(for: last)
+        if nextURL.isEmpty && tocItems.isEmpty && !effectiveTocURL.isEmpty {
+            await loadTocIfNeeded(silent: true)
+            guard !isClosed, let currentLast = chapters.last else { return }
+            nextURL = resolvedNextURL(for: currentLast)
+        }
+        guard !nextURL.isEmpty else { return }
+        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, nextURL) }) { return }
 
         isLoadingNext = true
+        nextChapterLoadFailed = false
         defer { isLoadingNext = false }
 
         do {
-            let nextChap = try await fetchChapter(url: last.nextURL, referer: last.url)
+            let nextChap = try await fetchChapter(url: nextURL, referer: last.url)
             guard !isClosed else { return }
             if chapters.contains(where: { NovelExtractor.isSameURL($0.url, nextChap.url) }) { return }
             chapters.append(nextChap)
@@ -396,21 +604,25 @@ final class ReaderViewModel: ObservableObject {
                 activeChapterIndex = max(0, activeChapterIndex - 1)
             }
             prefetchUpcoming(from: nextChap)
+            await refreshCacheStats()
         } catch {
-            showToast("下一章加载失败：\(error.localizedDescription)")
+            nextChapterLoadFailed = true
+            showToast("自动获取下一章失败：\(error.localizedDescription)")
         }
     }
 
     /// 滚屏模式：顶部加载上一章
     func prependPrevChapterInScroll() async {
-        guard !isLoadingPrev, let first = chapters.first, !first.prevURL.isEmpty else { return }
-        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, first.prevURL) }) { return }
+        guard !isLoadingPrev, let first = chapters.first else { return }
+        let prevURL = resolvedPrevURL(for: first)
+        guard !prevURL.isEmpty else { return }
+        if chapters.contains(where: { NovelExtractor.isSameURL($0.url, prevURL) }) { return }
 
         isLoadingPrev = true
         defer { isLoadingPrev = false }
 
         do {
-            let prevChap = try await fetchChapter(url: first.prevURL, referer: first.url)
+            let prevChap = try await fetchChapter(url: prevURL, referer: first.url)
             guard !isClosed else { return }
             if chapters.contains(where: { NovelExtractor.isSameURL($0.url, prevChap.url) }) { return }
             chapters.insert(prevChap, at: 0)
@@ -424,8 +636,14 @@ final class ReaderViewModel: ObservableObject {
         scrollProgressRatio = max(0, min(1, ratio))
         if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, chapterURL) }),
            idx != activeChapterIndex {
+            let movedForward = idx > activeChapterIndex
             activeChapterIndex = idx
             let current = chapters[idx]
+            if movedForward && isAutoScrolling && sleepTimerOption == .afterCurrentChapter {
+                isAutoScrolling = false
+                setSleepTimer(.off, showToastMessage: false)
+                showToast("本章已读完，自动滚屏定时停止")
+            }
             Task {
                 await recordBookAndHost(for: current)
                 prefetchUpcoming(from: current)
@@ -443,6 +661,9 @@ final class ReaderViewModel: ObservableObject {
     func updatePagedState(pageIndex: Int, pageCount: Int) {
         pagedPageCount = max(1, pageCount)
         pagedPageIndex = max(0, min(pageIndex, pagedPageCount - 1))
+        if pagedPageIndex >= max(0, pagedPageCount - 2) {
+            preloadNextChapterIntoMemory()
+        }
         scheduleSaveProgress()
     }
 
@@ -594,15 +815,21 @@ final class ReaderViewModel: ObservableObject {
 
     // MARK: - 目录与缓存统计
 
-    func loadTocIfNeeded(forceRefresh: Bool = false) async {
+    func loadTocIfNeeded(forceRefresh: Bool = false, silent: Bool = false) async {
         let url = effectiveTocURL
         guard !url.isEmpty else { return }
         if !forceRefresh && tocLoadedURL == url && !tocItems.isEmpty {
             await refreshCacheStats()
             return
         }
-        isTocLoading = true
-        defer { isTocLoading = false }
+        if !silent {
+            isTocLoading = true
+        }
+        defer {
+            if !silent {
+                isTocLoading = false
+            }
+        }
 
         if !forceRefresh {
             let cached = await database.loadToc(tocURL: url)
@@ -623,9 +850,12 @@ final class ReaderViewModel: ObservableObject {
                 await database.saveToc(tocURL: url, items: fetched)
             }
         } catch {
-            if tocItems.isEmpty {
+            if !silent && tocItems.isEmpty {
                 showToast("目录抓取失败：\(error.localizedDescription)")
             }
+        }
+        if let active = activeChapter {
+            await syncBookUnreadCount(for: active)
         }
         await refreshCacheStats()
     }
@@ -645,11 +875,11 @@ final class ReaderViewModel: ObservableObject {
             bookTitle: displayBookTitle,
             currentChapterURL: chap.url,
             tocURL: effectiveTocURL,
-            fallbackNextURL: chap.nextURL,
+            fallbackNextURL: resolvedNextURL(for: chap),
             count: count,
             customFilters: settingsStore.settings.customFilters
         )
-        showToast("开始后台缓存后续 \(count) 章")
+        showToast(count <= 0 ? "开始后台缓存后续全部章节" : "开始后台缓存后续 \(count) 章")
     }
 
     func clearCurrentBookCache() async {
@@ -680,6 +910,51 @@ final class ReaderViewModel: ObservableObject {
         }
     }
 
+    // MARK: - 定时关闭（听书 / 自动滚屏）
+
+    func setSleepTimer(_ option: SleepTimerOption, showToastMessage: Bool = true) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimerOption = option
+
+        switch option {
+        case .off:
+            sleepRemainingSeconds = 0
+            if showToastMessage {
+                showToast("已关闭定时停止")
+            }
+        case .afterCurrentChapter:
+            sleepRemainingSeconds = 0
+            if showToastMessage {
+                showToast("已设定：本章结束后自动停止")
+            }
+        case .minutes(let mins):
+            let total = max(60, mins * 60)
+            sleepRemainingSeconds = total
+            if showToastMessage {
+                showToast("已设定 \(mins) 分钟后自动停止")
+            }
+            sleepTimerTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    if self.sleepRemainingSeconds > 1 {
+                        self.sleepRemainingSeconds -= 1
+                    } else {
+                        self.sleepRemainingSeconds = 0
+                        self.sleepTimerOption = .off
+                        self.isAutoScrolling = false
+                        if self.speechManager.isActive {
+                            self.stopTTS()
+                        }
+                        self.showToast("定时时间已到，已停止听书与滚屏")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - 后台锁屏听书
 
     private func bindSpeechCallbacks() {
@@ -695,13 +970,22 @@ final class ReaderViewModel: ObservableObject {
         }
         speechManager.onChapterFinished = { [weak self] in
             guard let self, !self.isClosed else { return }
-            if let next = self.activeChapter?.nextURL, !next.isEmpty {
-                await self.jumpToChapter(url: next, initialRatio: 0, autoStartTTS: true)
-            } else {
-                self.speechManager.stop()
-                self.updateVolumeKeyActivation()
-                self.showToast("本章朗读完毕")
+            if self.sleepTimerOption == .afterCurrentChapter {
+                self.setSleepTimer(.off, showToastMessage: false)
+                self.stopTTS()
+                self.showToast("本章朗读完毕，定时已停止")
+                return
             }
+            if let active = self.activeChapter {
+                let next = self.resolvedNextURL(for: active)
+                if !next.isEmpty {
+                    await self.jumpToChapter(url: next, initialRatio: 0, autoStartTTS: true)
+                    return
+                }
+            }
+            self.speechManager.stop()
+            self.updateVolumeKeyActivation()
+            self.showToast("本章朗读完毕")
         }
         speechManager.onNextChapterCommand = { [weak self] in
             await self?.goNextChapter(autoStartTTS: true)

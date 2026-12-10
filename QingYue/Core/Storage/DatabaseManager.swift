@@ -56,6 +56,10 @@ public actor DatabaseManager {
             last_chapter_url TEXT NOT NULL,
             last_chapter_title TEXT NOT NULL,
             is_pinned INTEGER NOT NULL DEFAULT 0,
+            is_custom_title INTEGER NOT NULL DEFAULT 0,
+            latest_chapter_title TEXT NOT NULL DEFAULT '',
+            unread_chapter_count INTEGER NOT NULL DEFAULT 0,
+            last_checked_at REAL NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL,
             created_at REAL NOT NULL
         );
@@ -109,6 +113,17 @@ public actor DatabaseManager {
         );
         """
         sqlite3_exec(db, sql, nil, nil, nil)
+
+        // 兼容旧版本数据库的平滑列迁移（若列已存在则 SQLite 自动忽略）
+        let migrations = [
+            "ALTER TABLE books ADD COLUMN is_custom_title INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE books ADD COLUMN latest_chapter_title TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE books ADD COLUMN unread_chapter_count INTEGER NOT NULL DEFAULT 0;",
+            "ALTER TABLE books ADD COLUMN last_checked_at REAL NOT NULL DEFAULT 0;",
+        ]
+        for migration in migrations {
+            sqlite3_exec(db, migration, nil, nil, nil)
+        }
     }
 
     private func bindText(_ stmt: OpaquePointer?, index: Int32, value: String) {
@@ -147,7 +162,7 @@ public actor DatabaseManager {
         INSERT INTO books (id, title, original_title, source_host, toc_url, last_chapter_url, last_chapter_title, is_pinned, updated_at, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-            title = excluded.title,
+            title = CASE WHEN books.is_custom_title = 1 THEN books.title ELSE excluded.title END,
             original_title = excluded.original_title,
             source_host = CASE WHEN excluded.source_host != '' THEN excluded.source_host ELSE books.source_host END,
             toc_url = CASE WHEN excluded.toc_url != '' THEN excluded.toc_url ELSE books.toc_url END,
@@ -173,6 +188,7 @@ public actor DatabaseManager {
         let sql = """
         SELECT b.id, b.title, b.original_title, b.source_host, b.toc_url,
                b.last_chapter_url, b.last_chapter_title, b.is_pinned,
+               b.is_custom_title, b.latest_chapter_title, b.unread_chapter_count, b.last_checked_at,
                b.updated_at, b.created_at,
                (SELECT COUNT(*) FROM cached_chapters c WHERE c.book_id = b.id) AS cached_count
         FROM books b
@@ -182,6 +198,7 @@ public actor DatabaseManager {
         defer { sqlite3_finalize(stmt) }
         var rows: [BookRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
+            let checkedTS = sqlite3_column_double(stmt, 11)
             rows.append(BookRecord(
                 id: columnText(stmt, index: 0),
                 title: columnText(stmt, index: 1),
@@ -191,9 +208,13 @@ public actor DatabaseManager {
                 lastChapterURL: columnText(stmt, index: 5),
                 lastChapterTitle: columnText(stmt, index: 6),
                 isPinned: sqlite3_column_int(stmt, 7) != 0,
-                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8)),
-                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9)),
-                cachedChapterCount: Int(sqlite3_column_int(stmt, 10))
+                isCustomTitle: sqlite3_column_int(stmt, 8) != 0,
+                latestChapterTitle: columnText(stmt, index: 9),
+                unreadChapterCount: Int(sqlite3_column_int(stmt, 10)),
+                lastCheckedAt: checkedTS > 0 ? Date(timeIntervalSince1970: checkedTS) : nil,
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12)),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 13)),
+                cachedChapterCount: Int(sqlite3_column_int(stmt, 14))
             ))
         }
         return rows
@@ -204,6 +225,32 @@ public actor DatabaseManager {
         guard let stmt = prepare(sql) else { return }
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, index: 1, value: id)
+        sqlite3_step(stmt)
+    }
+
+    public func renameBook(id: String, newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let sql = "UPDATE books SET title = ?, is_custom_title = 1 WHERE id = ?;"
+        guard let stmt = prepare(sql) else { return }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: trimmed)
+        bindText(stmt, index: 2, value: id)
+        sqlite3_step(stmt)
+    }
+
+    public func updateBookTracking(id: String, latestChapterTitle: String, unreadCount: Int, checkedAt: Date = Date()) {
+        let sql = """
+        UPDATE books
+        SET latest_chapter_title = ?, unread_chapter_count = ?, last_checked_at = ?
+        WHERE id = ?;
+        """
+        guard let stmt = prepare(sql) else { return }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: latestChapterTitle)
+        sqlite3_bind_int(stmt, 2, Int32(max(0, unreadCount)))
+        sqlite3_bind_double(stmt, 3, checkedAt.timeIntervalSince1970)
+        bindText(stmt, index: 4, value: id)
         sqlite3_step(stmt)
     }
 

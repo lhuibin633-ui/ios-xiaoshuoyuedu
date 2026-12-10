@@ -63,12 +63,18 @@ struct OfflineDownloadSheetView: View {
                 .background(theme.accentSoftColor.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            HStack(spacing: 12) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 cacheActionButton(title: "缓存后续 20 章", subtitle: "约 15 秒") {
                     viewModel.startBatchCache(count: 20)
                 }
                 cacheActionButton(title: "缓存后续 50 章", subtitle: "通勤推荐") {
                     viewModel.startBatchCache(count: 50)
+                }
+                cacheActionButton(title: "缓存后续 100 章", subtitle: "长途离线") {
+                    viewModel.startBatchCache(count: 100)
+                }
+                cacheActionButton(title: "缓存后面全部", subtitle: "整本未读章节") {
+                    viewModel.startBatchCache(count: OfflineCacheService.cacheAllCount)
                 }
             }
             .disabled(cacheService.progress?.isRunning == true)

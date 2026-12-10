@@ -137,9 +137,17 @@ struct ReaderSettingsSheetView: View {
                 .foregroundStyle(theme.titleColor)
                 .tint(theme.accentColor)
 
-                Toggle("底部常驻章节进度与时间", isOn: Binding(
+                Toggle("顶部显示当前章节名与电量", isOn: Binding(
                     get: { settingsStore.settings.showStatusBar },
                     set: { val in settingsStore.update { $0.showStatusBar = val } }
+                ))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(theme.titleColor)
+                .tint(theme.accentColor)
+
+                Toggle("阅读与自动滚屏时保持屏幕常亮", isOn: Binding(
+                    get: { settingsStore.settings.keepScreenOn },
+                    set: { val in settingsStore.update { $0.keepScreenOn = val } }
                 ))
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(theme.titleColor)

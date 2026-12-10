@@ -10,6 +10,10 @@ public struct BookRecord: Identifiable, Hashable, Codable, Sendable {
     public var lastChapterURL: String
     public var lastChapterTitle: String
     public var isPinned: Bool
+    public var isCustomTitle: Bool
+    public var latestChapterTitle: String
+    public var unreadChapterCount: Int
+    public var lastCheckedAt: Date?
     public var updatedAt: Date
     public var createdAt: Date
     public var cachedChapterCount: Int
@@ -23,6 +27,10 @@ public struct BookRecord: Identifiable, Hashable, Codable, Sendable {
         lastChapterURL: String,
         lastChapterTitle: String,
         isPinned: Bool = false,
+        isCustomTitle: Bool = false,
+        latestChapterTitle: String = "",
+        unreadChapterCount: Int = 0,
+        lastCheckedAt: Date? = nil,
         updatedAt: Date = Date(),
         createdAt: Date = Date(),
         cachedChapterCount: Int = 0
@@ -35,6 +43,10 @@ public struct BookRecord: Identifiable, Hashable, Codable, Sendable {
         self.lastChapterURL = lastChapterURL
         self.lastChapterTitle = lastChapterTitle
         self.isPinned = isPinned
+        self.isCustomTitle = isCustomTitle
+        self.latestChapterTitle = latestChapterTitle
+        self.unreadChapterCount = unreadChapterCount
+        self.lastCheckedAt = lastCheckedAt
         self.updatedAt = updatedAt
         self.createdAt = createdAt
         self.cachedChapterCount = cachedChapterCount

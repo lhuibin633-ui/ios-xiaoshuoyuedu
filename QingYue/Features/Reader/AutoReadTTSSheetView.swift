@@ -152,6 +152,48 @@ struct AutoReadTTSSheetView: View {
                         .foregroundStyle(theme.mutedColor)
                 }
             }
+
+            Divider().overlay(theme.borderColor)
+
+            // 睡眠定时关闭
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("定时关闭（同时停止听书与自动滚屏）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.titleColor)
+                    Spacer()
+                    if let badge = viewModel.sleepTimerBadgeText {
+                        Text(badge)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(theme.accentColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(theme.accentSoftColor, in: Capsule())
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(SleepTimerOption.presets) { option in
+                        let selected = viewModel.sleepTimerOption == option
+                        Button {
+                            viewModel.setSleepTimer(option)
+                        } label: {
+                            Text(option.label)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? theme.accentColor : theme.mutedColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    selected ? theme.accentSoftColor : theme.cardColor,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.top, 12)

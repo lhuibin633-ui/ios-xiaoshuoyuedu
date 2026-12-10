@@ -133,6 +133,7 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var textIndent: Bool = true
     public var autoPreload: Bool = true
     public var showStatusBar: Bool = true
+    public var keepScreenOn: Bool = true
     public var volumeKeyPaging: Bool = false
     /// 15 ~ 140 pt/s
     public var autoScrollSpeed: Double = 40
@@ -146,6 +147,59 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var customFilters: [String] = []
 
     public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case convertMode
+        case convertQuotes
+        case pageMode
+        case themeID
+        case followSystemDark
+        case brightness
+        case fontFamily
+        case fontSize
+        case lineHeight
+        case paragraphSpacing
+        case paddingX
+        case textIndent
+        case autoPreload
+        case showStatusBar
+        case keepScreenOn
+        case volumeKeyPaging
+        case autoScrollSpeed
+        case ttsRate
+        case ttsVoiceIdentifier
+        case adBlockEnabled
+        case searchEngine
+        case autoEnterGlobal
+        case customFilters
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        convertMode = try c.decodeIfPresent(ConvertMode.self, forKey: .convertMode) ?? .tw2sp
+        convertQuotes = try c.decodeIfPresent(Bool.self, forKey: .convertQuotes) ?? true
+        pageMode = try c.decodeIfPresent(PageMode.self, forKey: .pageMode) ?? .scroll
+        themeID = try c.decodeIfPresent(ReaderThemeID.self, forKey: .themeID) ?? .parchment
+        followSystemDark = try c.decodeIfPresent(Bool.self, forKey: .followSystemDark) ?? true
+        brightness = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 100
+        fontFamily = try c.decodeIfPresent(ReaderFontFamily.self, forKey: .fontFamily) ?? .pingfang
+        fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 19
+        lineHeight = try c.decodeIfPresent(Double.self, forKey: .lineHeight) ?? 1.85
+        paragraphSpacing = try c.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 0.85
+        paddingX = try c.decodeIfPresent(Double.self, forKey: .paddingX) ?? 20
+        textIndent = try c.decodeIfPresent(Bool.self, forKey: .textIndent) ?? true
+        autoPreload = try c.decodeIfPresent(Bool.self, forKey: .autoPreload) ?? true
+        showStatusBar = try c.decodeIfPresent(Bool.self, forKey: .showStatusBar) ?? true
+        keepScreenOn = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? true
+        volumeKeyPaging = try c.decodeIfPresent(Bool.self, forKey: .volumeKeyPaging) ?? false
+        autoScrollSpeed = try c.decodeIfPresent(Double.self, forKey: .autoScrollSpeed) ?? 40
+        ttsRate = try c.decodeIfPresent(Double.self, forKey: .ttsRate) ?? 1.15
+        ttsVoiceIdentifier = try c.decodeIfPresent(String.self, forKey: .ttsVoiceIdentifier) ?? ""
+        adBlockEnabled = try c.decodeIfPresent(Bool.self, forKey: .adBlockEnabled) ?? true
+        searchEngine = try c.decodeIfPresent(SearchEngine.self, forKey: .searchEngine) ?? .bing
+        autoEnterGlobal = try c.decodeIfPresent(Bool.self, forKey: .autoEnterGlobal) ?? false
+        customFilters = try c.decodeIfPresent([String].self, forKey: .customFilters) ?? []
+    }
 
     /// 遮罩不透明度（0.0 ~ 0.65）
     public var dimmerOpacity: Double {

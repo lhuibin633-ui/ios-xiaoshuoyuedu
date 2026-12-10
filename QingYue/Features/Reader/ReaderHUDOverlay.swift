@@ -7,10 +7,54 @@ struct ReaderHUDOverlay: View {
     let onExit: () -> Void
     let onOpenSource: () -> Void
 
+    @State private var isDraggingSlider = false
+    @State private var sliderValue: Double = 0
+
+    private var usesTocSlider: Bool {
+        viewModel.tocItems.count > 1
+    }
+
+    private var usesPageSlider: Bool {
+        !usesTocSlider && settingsStore.settings.pageMode == .paged && viewModel.pagedPageCount > 1
+    }
+
+    private var sliderMaxValue: Double {
+        if usesTocSlider {
+            return Double(max(1, viewModel.tocItems.count - 1))
+        }
+        if usesPageSlider {
+            return Double(max(1, viewModel.pagedPageCount - 1))
+        }
+        return 1
+    }
+
+    private var currentSyncedSliderValue: Double {
+        if usesTocSlider {
+            return Double(viewModel.activeTocIndex ?? 0)
+        }
+        if usesPageSlider {
+            return Double(viewModel.pagedPageIndex)
+        }
+        return 0
+    }
+
+    private var progressCaption: String {
+        if isDraggingSlider {
+            let targetIdx = Int(sliderValue.rounded())
+            if usesTocSlider, targetIdx >= 0, targetIdx < viewModel.tocItems.count {
+                return "松手跳转 · 第 \(targetIdx + 1)/\(viewModel.tocItems.count) 章：\(viewModel.tr(viewModel.tocItems[targetIdx].title))"
+            }
+            if usesPageSlider {
+                return "松手跳转 · 第 \(targetIdx + 1) / \(viewModel.pagedPageCount) 页"
+            }
+        }
+        return viewModel.hudProgressLabel
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // 顶部控制栏
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: onExit) {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
@@ -19,7 +63,7 @@ struct ReaderHUDOverlay: View {
                             .font(.subheadline.weight(.medium))
                     }
                     .foregroundStyle(theme.titleColor)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
                     .frame(height: 34)
                 }
 
@@ -36,13 +80,32 @@ struct ReaderHUDOverlay: View {
                 .frame(maxWidth: .infinity)
 
                 Button {
+                    Task { await viewModel.refreshCurrentChapter() }
+                } label: {
+                    Group {
+                        if viewModel.isRefreshingChapter {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(theme.titleColor)
+                        }
+                    }
+                    .frame(width: 30, height: 34)
+                }
+                .disabled(viewModel.isRefreshingChapter)
+                .accessibilityLabel("重新抓取当前章")
+
+                Button {
                     viewModel.cycleConvertMode()
                 } label: {
                     Text(settingsStore.settings.convertMode.shortLabel)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(theme.accentColor)
-                        .padding(.horizontal, 11)
-                        .frame(height: 30)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
                         .background(theme.accentSoftColor, in: Capsule())
                 }
                 .accessibilityLabel("切换繁简模式")
@@ -51,7 +114,7 @@ struct ReaderHUDOverlay: View {
                     Text("原页")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(theme.titleColor)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 5)
                         .frame(height: 34)
                 }
             }
@@ -70,38 +133,68 @@ struct ReaderHUDOverlay: View {
 
             // 底部控制栏
             VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await viewModel.goPrevChapter() }
-                    } label: {
-                        Text("上一章")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(theme.titleColor)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(theme.cardColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .disabled(viewModel.activeChapter?.prevURL.isEmpty ?? true)
-                    .opacity((viewModel.activeChapter?.prevURL.isEmpty ?? true) ? 0.35 : 1)
-
-                    Text(viewModel.hudProgressLabel)
+                VStack(spacing: 6) {
+                    Text(progressCaption)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(theme.mutedColor)
+                        .foregroundStyle(isDraggingSlider ? theme.accentColor : theme.mutedColor)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
 
-                    Button {
-                        Task { await viewModel.goNextChapter() }
-                    } label: {
-                        Text("下一章")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(theme.titleColor)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(theme.cardColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await viewModel.goPrevChapter() }
+                        } label: {
+                            Text("上一章")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(theme.titleColor)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(theme.cardColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .disabled(!viewModel.hasPrevChapterForActive)
+                        .opacity(viewModel.hasPrevChapterForActive ? 1 : 0.35)
+
+                        if usesTocSlider || usesPageSlider {
+                            Slider(
+                                value: Binding(
+                                    get: { isDraggingSlider ? sliderValue : currentSyncedSliderValue },
+                                    set: { sliderValue = $0 }
+                                ),
+                                in: 0...sliderMaxValue,
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    if editing {
+                                        sliderValue = currentSyncedSliderValue
+                                        isDraggingSlider = true
+                                    } else {
+                                        isDraggingSlider = false
+                                        let target = Int(sliderValue.rounded())
+                                        if usesTocSlider {
+                                            Task { await viewModel.jumpToTocIndex(target) }
+                                        } else if usesPageSlider {
+                                            viewModel.jumpToPageIndex(target)
+                                        }
+                                    }
+                                }
+                            )
+                            .tint(theme.accentColor)
+                        } else {
+                            Spacer()
+                        }
+
+                        Button {
+                            Task { await viewModel.goNextChapter() }
+                        } label: {
+                            Text("下一章")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(theme.titleColor)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(theme.cardColor, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .disabled(!viewModel.hasNextChapterForActive)
+                        .opacity(viewModel.hasNextChapterForActive ? 1 : 0.35)
                     }
-                    .disabled(viewModel.activeChapter?.nextURL.isEmpty ?? true)
-                    .opacity((viewModel.activeChapter?.nextURL.isEmpty ?? true) ? 0.35 : 1)
                 }
                 .padding(.bottom, 6)
                 .overlay(alignment: .bottom) {
@@ -123,7 +216,7 @@ struct ReaderHUDOverlay: View {
             .overlay(alignment: .top) {
                 Rectangle().fill(theme.borderColor).frame(height: 0.5)
             }
-            .offset(y: viewModel.isHUDOpen ? 0 : 180)
+            .offset(y: viewModel.isHUDOpen ? 0 : 210)
             .opacity(viewModel.isHUDOpen ? 1 : 0)
             .allowsHitTesting(viewModel.isHUDOpen)
         }

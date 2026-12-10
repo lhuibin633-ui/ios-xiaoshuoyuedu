@@ -66,6 +66,7 @@ struct PagedReaderView: UIViewControllerRepresentable {
 
         private var paginated: PaginatedChapter?
         private var currentIndex: Int = 0
+        private var panStartPageIndex: Int = 0
         private var lastSignature: LayoutSignature?
         private var lastCommandToken: Int = -1
         private var lastHighlightBlock: Int = -1
@@ -77,8 +78,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
 
         func handleViewportSizeChanged(_ containerSize: CGSize, safeInsets: UIEdgeInsets) {
             let padX = CGFloat(parent.settings.paddingX)
-            let topPad = safeInsets.top + 14
-            let bottomPad = safeInsets.bottom + (parent.settings.showStatusBar ? 34 : 16)
+            let topPad: CGFloat = 8
+            let bottomPad = safeInsets.bottom + 14
             let textSize = CGSize(
                 width: max(160, containerSize.width - padX * 2),
                 height: max(180, containerSize.height - topPad - bottomPad)
@@ -185,9 +186,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
             guard let content = pageContent(at: index), let container else { return nil }
             let safeInsets = container.view.safeAreaInsets
             let insets = UIEdgeInsets(
-                top: safeInsets.top + 14,
+                top: 8,
                 left: CGFloat(parent.settings.paddingX),
-                bottom: safeInsets.bottom + (parent.settings.showStatusBar ? 34 : 16),
+                bottom: safeInsets.bottom + 14,
                 right: CGFloat(parent.settings.paddingX)
             )
             let hl = parent.ttsHighlightBlockIndex >= 0 ? content.highlightRange(for: parent.ttsHighlightBlockIndex) : nil
@@ -290,12 +291,16 @@ struct PagedReaderView: UIViewControllerRepresentable {
             parent.onPageStateChanged(currentIndex, count)
         }
 
+        func beginEdgePan() {
+            panStartPageIndex = currentIndex
+        }
+
         func handleEdgeSwipe(isForward: Bool) {
             guard !parent.isHUDOpen else { return }
             let count = paginated?.pageCount ?? 1
-            if isForward && currentIndex >= count - 1 {
+            if isForward && panStartPageIndex >= count - 1 && currentIndex >= count - 1 {
                 parent.onRequestNextChapter()
-            } else if !isForward && currentIndex <= 0 {
+            } else if !isForward && panStartPageIndex <= 0 && currentIndex <= 0 {
                 parent.onRequestPrevChapter()
             }
         }
@@ -325,16 +330,11 @@ final class PagedContainerViewController: UIViewController, UIGestureRecognizerD
         tap.delegate = self
         view.addGestureRecognizer(tap)
 
-        // 章节首页向右滑 / 末页向左滑跨章衔接
-        let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
-        swipeLeft.direction = .left
-        swipeLeft.delegate = self
-        view.addGestureRecognizer(swipeLeft)
-
-        let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
-        swipeRight.direction = .right
-        swipeRight.delegate = self
-        view.addGestureRecognizer(swipeRight)
+        // 章节首页向右滑 / 末页向左滑跨章衔接（同时支持慢速拖拽越界自动切章）
+        let edgePan = UIPanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
+        edgePan.cancelsTouchesInView = false
+        edgePan.delegate = self
+        view.addGestureRecognizer(edgePan)
     }
 
     override func viewDidLayoutSubviews() {
@@ -353,15 +353,24 @@ final class PagedContainerViewController: UIViewController, UIGestureRecognizerD
         delegateCoordinator?.handleTap(atNormalizedX: ratio)
     }
 
-    @objc private func handleSwipe(_ recognizer: UISwipeGestureRecognizer) {
-        delegateCoordinator?.handleEdgeSwipe(isForward: recognizer.direction == .left)
+    @objc private func handleEdgePan(_ recognizer: UIPanGestureRecognizer) {
+        if recognizer.state == .began {
+            delegateCoordinator?.beginEdgePan()
+            return
+        }
+        guard recognizer.state == .ended else { return }
+        let translation = recognizer.translation(in: view)
+        let velocity = recognizer.velocity(in: view)
+        guard abs(translation.x) > 48 || abs(velocity.x) > 450 else { return }
+        guard abs(translation.x) > abs(translation.y) * 1.25 else { return }
+        delegateCoordinator?.handleEdgeSwipe(isForward: translation.x < 0)
     }
 
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        gestureRecognizer is UISwipeGestureRecognizer
+        gestureRecognizer is UIPanGestureRecognizer
     }
 }
 

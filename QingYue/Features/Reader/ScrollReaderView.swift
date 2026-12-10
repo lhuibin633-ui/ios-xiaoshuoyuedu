@@ -12,6 +12,8 @@ struct ScrollReaderView: UIViewRepresentable {
     let chapters: [NovelChapter]
     let settings: ReaderSettings
     let theme: ReaderTheme
+    let hasNextChapter: Bool
+    let nextLoadFailed: Bool
     let isLoadingPrev: Bool
     let isLoadingNext: Bool
     let isAutoScrolling: Bool
@@ -26,6 +28,7 @@ struct ScrollReaderView: UIViewRepresentable {
     let onScrollSpy: (String, Double) -> Void
     let onClearPendingRatio: () -> Void
     let onNeedAppendNext: () -> Void
+    let onRetryAppendNext: () -> Void
     let onRequestLoadPrev: () -> Void
     let onOpenToc: () -> Void
 
@@ -137,8 +140,9 @@ struct ScrollReaderView: UIViewRepresentable {
             scrollView.backgroundColor = state.theme.uiBackgroundColor
             scrollView.indicatorStyle = state.theme.isDark ? .white : .black
 
-            let topInset = scrollView.safeAreaInsets.top + 14
-            let bottomInset = scrollView.safeAreaInsets.bottom + (state.settings.showStatusBar ? 42 : 20)
+            // 顶部状态栏已独立占位，这里不再叠加 safeAreaInsets.top；底部无状态栏遮挡
+            let topInset: CGFloat = 8
+            let bottomInset = scrollView.safeAreaInsets.bottom + 24
             if abs(scrollView.contentInset.top - topInset) > 1 || abs(scrollView.contentInset.bottom - bottomInset) > 1 {
                 let atTop = scrollView.contentOffset.y <= -scrollView.contentInset.top + 4
                 isAdjustingOffset = true
@@ -186,6 +190,7 @@ struct ScrollReaderView: UIViewRepresentable {
                         sv.contentOffset.y = minOffsetY
                     }
                     self.isAdjustingOffset = false
+                    self.checkAutoAppendIfNearBottom(scrollView: sv)
                 }
             } else if styleChanged {
                 let minY = -scrollView.contentInset.top
@@ -200,6 +205,20 @@ struct ScrollReaderView: UIViewRepresentable {
             updateTopAndFooterControls(state: state)
             updateTTSHighlight(chapterURL: state.ttsHighlightChapterURL, blockIndex: state.ttsHighlightBlockIndex, theme: state.theme, scrollView: scrollView)
             updateDisplayLink(active: state.isAutoScrolling)
+            checkAutoAppendIfNearBottom(scrollView: scrollView)
+        }
+
+        private func checkAutoAppendIfNearBottom(scrollView: UIScrollView) {
+            guard !parent.isLoadingNext,
+                  parent.hasNextChapter,
+                  !parent.nextLoadFailed,
+                  scrollView.bounds.height > 100 else { return }
+            let remaining = scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height
+            if remaining < 1400 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onNeedAppendNext()
+                }
+            }
         }
 
         private func rebuildAll(
@@ -363,14 +382,20 @@ struct ScrollReaderView: UIViewRepresentable {
             prevButton?.isEnabled = !state.isLoadingPrev
 
             let last = state.chapters.last
-            let hasNext = !(last?.nextURL.isEmpty ?? true)
+            let hasNext = state.hasNextChapter
             let hasToc = !(last?.tocURL.isEmpty ?? true)
             if hasNext {
                 footerModeIsToc = false
-                footerStatusLabel?.text = state.isLoadingNext ? "正在无缝加载下一章并繁转简…" : "继续下滑自动加载下一章"
-                footerActionButton?.setTitle(state.isLoadingNext ? "加载中…" : "立即加载下一章 →", for: .normal)
-                footerActionButton?.isHidden = false
-                footerActionButton?.isEnabled = !state.isLoadingNext
+                if state.nextLoadFailed {
+                    footerStatusLabel?.text = "自动获取下一章失败"
+                    footerActionButton?.setTitle("重试加载下一章", for: .normal)
+                    footerActionButton?.isHidden = false
+                    footerActionButton?.isEnabled = !state.isLoadingNext
+                } else {
+                    footerStatusLabel?.text = state.isLoadingNext ? "正在自动获取下一章并繁转简…" : "正在准备自动衔接下一章…"
+                    footerActionButton?.isHidden = true
+                    footerActionButton?.isEnabled = false
+                }
             } else {
                 footerModeIsToc = true
                 footerStatusLabel?.text = "— 已到达当前最新章节 —"
@@ -466,9 +491,10 @@ struct ScrollReaderView: UIViewRepresentable {
             guard scrollView.contentSize.height > 10 else { return }
             let capturedURL = activeURL
             let capturedRatio = activeRatio
-            let shouldAppend = scrollView.contentSize.height > scrollView.bounds.height * 0.5
-                && (scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height) < 900
-                && parent.settings.autoPreload
+            let shouldAppend = parent.hasNextChapter
+                && !parent.isLoadingNext
+                && !parent.nextLoadFailed
+                && (scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height) < 1400
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -493,7 +519,7 @@ struct ScrollReaderView: UIViewRepresentable {
             if footerModeIsToc {
                 parent.onOpenToc()
             } else {
-                parent.onNeedAppendNext()
+                parent.onRetryAppendNext()
             }
         }
 
