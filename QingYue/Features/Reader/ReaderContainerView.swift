@@ -264,6 +264,21 @@ struct ReaderContainerView: View {
         .onChange(of: speechManager.isActive) { _ in
             viewModel.updateVolumeKeyActivation()
         }
+        .sheet(item: $viewModel.pendingVerification, onDismiss: {
+            viewModel.handleVerificationSheetDismissed()
+        }) { request in
+            VerificationWebSheet(
+                request: request,
+                customFilters: settingsStore.settings.customFilters,
+                onCompleted: { chapter in
+                    viewModel.handleVerificationCompleted(chapter: chapter, for: request)
+                },
+                onCancel: {
+                    viewModel.handleVerificationCancelled()
+                }
+            )
+            .interactiveDismissDisabled(false)
+        }
     }
 
     private func updateIdleTimer() {

@@ -57,6 +57,7 @@ final class ReaderViewModel: ObservableObject {
     @Published var isHUDOpen: Bool = false
     @Published var activePanel: ReaderPanel?
     @Published var toastMessage: String?
+    @Published var pendingVerification: VerificationRequest?
 
     // 滚动模式同步令牌
     @Published private(set) var scrollResetToken: Int = 0
@@ -109,6 +110,7 @@ final class ReaderViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var sleepTimerTask: Task<Void, Never>?
     private var preloadMemoryTask: Task<Void, Never>?
+    private var pendingVerificationRetry: (() async -> Void)?
     private var isNavigatingChapter = false
     private var isClosed = false
 
@@ -290,6 +292,13 @@ final class ReaderViewModel: ObservableObject {
                 isInitialLoading = false
                 await afterChapterActivated(loaded, restoreSavedProgress: true)
                 prefetchUpcoming(from: loaded)
+            } catch WebFetchError.verificationRequired(let verifyURL) {
+                guard !isClosed else { return }
+                isInitialLoading = false
+                errorMessage = "该网站需要完成人机验证"
+                presentVerification(urlString: verifyURL) { [weak self] in
+                    await self?.start()
+                }
             } catch {
                 guard !isClosed else { return }
                 isInitialLoading = false
@@ -297,12 +306,8 @@ final class ReaderViewModel: ObservableObject {
             }
         }
         await refreshCacheStats()
-        // 静默拉取目录，保障底部进度滑块、全书进度与目录兜底自动获取下一章可用
-        if !effectiveTocURL.isEmpty {
-            Task { [weak self] in
-                await self?.loadTocIfNeeded(silent: true)
-            }
-        }
+        // 仅读取本地已缓存目录（不发网络请求），彻底避免进章时后台联网抓目录触发网站风控
+        await loadCachedTocOnly()
     }
 
     func cleanupOnExit() {
@@ -311,6 +316,8 @@ final class ReaderViewModel: ObservableObject {
         saveProgressTask?.cancel()
         sleepTimerTask?.cancel()
         preloadMemoryTask?.cancel()
+        pendingVerification = nil
+        pendingVerificationRetry = nil
         sleepTimerOption = .off
         sleepRemainingSeconds = 0
         saveProgressNow()
@@ -370,12 +377,65 @@ final class ReaderViewModel: ObservableObject {
 
     private func prefetchUpcoming(from chapter: NovelChapter) {
         guard settingsStore.settings.autoPreload else { return }
+        // 仅礼貌预加载下 1 章，避免多章并发触发人机验证
         cacheService.prefetchUpcoming(
             from: chapter,
-            count: 2,
+            count: 1,
             bookID: resolvedBookID(for: chapter),
             customFilters: settingsStore.settings.customFilters
         )
+    }
+
+    private func presentVerification(urlString: String, retry: @escaping () async -> Void) {
+        guard !isClosed, pendingVerification == nil, let url = URL(string: urlString) else { return }
+        isAutoScrolling = false
+        pendingVerificationRetry = retry
+        pendingVerification = VerificationRequest(url: url)
+    }
+
+    func handleVerificationCompleted(chapter: NovelChapter?, for request: VerificationRequest) {
+        if let host = request.url.host {
+            WebPageFetcher.shared.markHostPrefersWebView(host)
+        }
+        let retry = pendingVerificationRetry
+        pendingVerification = nil
+        pendingVerificationRetry = nil
+        nextChapterLoadFailed = false
+
+        Task { [weak self] in
+            guard let self, !self.isClosed else { return }
+            if let chapter {
+                self.storeInMemory(chapter)
+                if let reqKey = NovelChapter.normalizeURLKey(request.url.absoluteString) {
+                    self.memoryCache[reqKey] = chapter
+                }
+                let bID = self.resolvedBookID(for: chapter)
+                await self.database.saveCachedChapter(chapter, bookID: bID)
+                if !NovelExtractor.isSameURL(request.url.absoluteString, chapter.url) {
+                    var alias = chapter
+                    alias.url = request.url.absoluteString
+                    await self.database.saveCachedChapter(alias, bookID: bID)
+                }
+                self.showToast("验证完成，已自动继续阅读")
+            } else {
+                self.showToast("验证完成，正在继续加载…")
+            }
+            if let retry {
+                await retry()
+            }
+        }
+    }
+
+    func handleVerificationCancelled() {
+        pendingVerification = nil
+        pendingVerificationRetry = nil
+        showToast("已取消验证，可随时点击重试")
+    }
+
+    func handleVerificationSheetDismissed() {
+        if pendingVerification == nil {
+            pendingVerificationRetry = nil
+        }
     }
 
     private func afterChapterActivated(_ chapter: NovelChapter, restoreSavedProgress: Bool) async {
@@ -454,6 +514,10 @@ final class ReaderViewModel: ObservableObject {
             if wasSpeaking {
                 startTTS(fromBlockIndex: 0)
             }
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            presentVerification(urlString: verifyURL) { [weak self] in
+                await self?.jumpToChapter(url: url, initialRatio: initialRatio, autoStartTTS: wasSpeaking)
+            }
         } catch {
             showToast("章节加载失败：\(error.localizedDescription)")
         }
@@ -497,6 +561,22 @@ final class ReaderViewModel: ObservableObject {
             await recordBookAndHost(for: refreshed)
             await refreshCacheStats()
             showToast("已重新抓取：\(tr(refreshed.title))")
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            presentVerification(urlString: verifyURL) { [weak self] in
+                guard let self else { return }
+                let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+                if let verified = self.memoryCache[key] {
+                    if let idx = self.chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
+                        self.chapters[idx] = verified
+                    }
+                    self.nextChapterLoadFailed = false
+                    self.contentRevision += 1
+                    await self.recordBookAndHost(for: verified)
+                    await self.refreshCacheStats()
+                } else {
+                    await self.refreshCurrentChapter()
+                }
+            }
         } catch {
             showToast("重新抓取失败：\(error.localizedDescription)")
         }
@@ -605,6 +685,11 @@ final class ReaderViewModel: ObservableObject {
             }
             prefetchUpcoming(from: nextChap)
             await refreshCacheStats()
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            nextChapterLoadFailed = true
+            presentVerification(urlString: verifyURL) { [weak self] in
+                await self?.appendNextChapterInScroll(userTriggeredRetry: true)
+            }
         } catch {
             nextChapterLoadFailed = true
             showToast("自动获取下一章失败：\(error.localizedDescription)")
@@ -627,6 +712,10 @@ final class ReaderViewModel: ObservableObject {
             if chapters.contains(where: { NovelExtractor.isSameURL($0.url, prevChap.url) }) { return }
             chapters.insert(prevChap, at: 0)
             activeChapterIndex += 1
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            presentVerification(urlString: verifyURL) { [weak self] in
+                await self?.prependPrevChapterInScroll()
+            }
         } catch {
             showToast("上一章加载失败：\(error.localizedDescription)")
         }
@@ -815,6 +904,20 @@ final class ReaderViewModel: ObservableObject {
 
     // MARK: - 目录与缓存统计
 
+    /// 仅从本地 SQLite 加载已缓存目录（零网络请求）
+    private func loadCachedTocOnly() async {
+        let url = effectiveTocURL
+        guard !url.isEmpty else { return }
+        let cached = await database.loadToc(tocURL: url)
+        if !cached.isEmpty {
+            tocItems = cached
+            tocLoadedURL = url
+            if let active = activeChapter {
+                await syncBookUnreadCount(for: active)
+            }
+        }
+    }
+
     func loadTocIfNeeded(forceRefresh: Bool = false, silent: Bool = false) async {
         let url = effectiveTocURL
         guard !url.isEmpty else { return }
@@ -836,6 +939,12 @@ final class ReaderViewModel: ObservableObject {
             if !cached.isEmpty {
                 tocItems = cached
                 tocLoadedURL = url
+                if let active = activeChapter {
+                    await syncBookUnreadCount(for: active)
+                }
+                await refreshCacheStats()
+                // 本地已有目录缓存且非用户手动刷新时，直接复用不再发网络请求
+                return
             }
         }
 
@@ -848,6 +957,12 @@ final class ReaderViewModel: ObservableObject {
                 tocItems = fetched
                 tocLoadedURL = url
                 await database.saveToc(tocURL: url, items: fetched)
+            }
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            if !silent {
+                presentVerification(urlString: verifyURL) { [weak self] in
+                    await self?.loadTocIfNeeded(forceRefresh: true, silent: false)
+                }
             }
         } catch {
             if !silent && tocItems.isEmpty {

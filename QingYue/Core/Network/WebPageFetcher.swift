@@ -18,6 +18,7 @@ public struct FetchedPage: Sendable {
 public enum WebFetchError: LocalizedError, Sendable {
     case invalidURL(String)
     case httpStatus(Int)
+    case verificationRequired(String)
     case emptyContent
     case timeout
 
@@ -25,21 +26,28 @@ public enum WebFetchError: LocalizedError, Sendable {
         switch self {
         case .invalidURL(let raw): return "无效网址：\(raw)"
         case .httpStatus(let code): return "网页请求失败（HTTP \(code)）"
+        case .verificationRequired: return "该网站需要进行人机验证，请在弹窗中完成验证后继续"
         case .emptyContent: return "未能从该页面提取到有效正文"
         case .timeout: return "网页加载超时"
         }
     }
 }
 
-/// 双通道网页抓取器：优先高速 URLSession（同步 WKWebView Cookie + 自动识别 GBK/GB18030/Big5），
-/// 遇到依赖 JS 动态渲染正文时自动回退至离屏隐藏 WKWebView。
+/// 双通道网页抓取器：优先高速 URLSession（双向同步 WKWebView Cookie + 自动识别 GBK/GB18030/Big5），
+/// 对曾触发验证或依赖 JS 动态渲染正文的站点复用真实 WKWebView 会话，遇到人机验证立即交由用户在可见窗口完成。
 public final class WebPageFetcher: @unchecked Sendable {
     public static let shared = WebPageFetcher()
 
-    public static let mobileSafariUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    public static let mobileSafariUserAgent: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let major = v.majorVersion > 0 ? v.majorVersion : 17
+        let minor = v.minorVersion >= 0 ? v.minorVersion : 5
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(major)_\(minor) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).\(minor) Mobile/15E148 Safari/604.1"
+    }()
 
     private let session: URLSession
+    private let hostLock = NSLock()
+    private var webViewPreferredHosts = Set<String>()
 
     public init(session: URLSession? = nil) {
         if let session {
@@ -51,6 +59,94 @@ public final class WebPageFetcher: @unchecked Sendable {
             config.httpShouldSetCookies = true
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             self.session = URLSession(configuration: config)
+        }
+    }
+
+    public func markHostPrefersWebView(_ host: String) {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        hostLock.lock()
+        webViewPreferredHosts.insert(normalized)
+        hostLock.unlock()
+    }
+
+    public func shouldPreferWebView(for url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        hostLock.lock()
+        let matched = webViewPreferredHosts.contains(host)
+        hostLock.unlock()
+        return matched
+    }
+
+    /// 识别常见网站人机验证 / Cloudflare / 安全校验拦截页（不绕过，仅用于及时停止重试并弹出可见验证窗）
+    public static func isVerificationGate(html: String, statusCode: Int = 200, finalURL: String = "") -> Bool {
+        let lowerURL = finalURL.lowercased()
+        if lowerURL.contains("/cdn-cgi/challenge")
+            || lowerURL.contains("captcha")
+            || lowerURL.contains("verify") && lowerURL.contains("human") {
+            return true
+        }
+
+        // 若页面本身已包含大量小说正文，避免因剧情对话中提到“验证”而误判
+        if statusCode == 200,
+           let extracted = NovelExtractor.extractChapter(fromHTML: html, url: finalURL.isEmpty ? "https://example.com/1.html" : finalURL),
+           extracted.cnCount >= 140,
+           extracted.blocks.count >= 3 {
+            return false
+        }
+
+        let sample = String(html.prefix(24_000)).lowercased()
+        let markers = [
+            "cdn-cgi/challenge-platform",
+            "cf-browser-verification",
+            "cf-turnstile",
+            "challenges.cloudflare.com",
+            "just a moment...",
+            "attention required! | cloudflare",
+            "checking your browser",
+            "verify you are human",
+            "enable javascript and cookies to continue",
+            "g-recaptcha",
+            "h-captcha",
+            "hcaptcha.com",
+            "recaptcha/api.js",
+            "geetest",
+            "ddos-guard",
+            "人机验证",
+            "安全验证",
+            "行为验证",
+            "验证您是真人",
+            "请完成验证",
+            "滑动验证",
+            "点击验证",
+            "访问过于频繁",
+            "正在检查您的浏览器",
+            "请稍候，正在验证",
+        ]
+        if markers.contains(where: { sample.contains($0) }) {
+            return true
+        }
+
+        if statusCode == 403 || statusCode == 429 || statusCode == 503 {
+            return sample.contains("cloudflare")
+                || sample.contains("captcha")
+                || sample.contains("challenge")
+                || sample.contains("验证")
+                || sample.contains("shield")
+                || sample.contains("waf")
+        }
+        return false
+    }
+
+    private func persistResponseCookies(from response: HTTPURLResponse, url: URL) async {
+        guard let headers = response.allHeaderFields as? [String: String] else { return }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+        guard !cookies.isEmpty else { return }
+        await MainActor.run {
+            let store = WKWebsiteDataStore.default().httpCookieStore
+            for cookie in cookies {
+                store.setCookie(cookie)
+            }
         }
     }
 
@@ -105,12 +201,21 @@ public final class WebPageFetcher: @unchecked Sendable {
         }
 
         let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...399).contains(http.statusCode) {
-            throw WebFetchError.httpStatus(http.statusCode)
-        }
-        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
+        let http = response as? HTTPURLResponse
+        let statusCode = http?.statusCode ?? 200
         let finalURL = response.url?.absoluteString ?? urlString
+        if let http, let respURL = response.url ?? URL(string: finalURL) {
+            await persistResponseCookies(from: http, url: respURL)
+        }
+        let contentType = http?.value(forHTTPHeaderField: "Content-Type")
         let decoded = CharsetDecoder.decode(data: data, contentType: contentType, fallbackCharset: fallbackCharset)
+        if Self.isVerificationGate(html: decoded.html, statusCode: statusCode, finalURL: finalURL) {
+            if let host = url.host { markHostPrefersWebView(host) }
+            throw WebFetchError.verificationRequired(finalURL)
+        }
+        if !(200...399).contains(statusCode) {
+            throw WebFetchError.httpStatus(statusCode)
+        }
         return FetchedPage(html: decoded.html, finalURL: finalURL, charset: decoded.charset, usedWebViewFallback: false)
     }
 
@@ -156,33 +261,48 @@ public final class WebPageFetcher: @unchecked Sendable {
     ) async throws -> NovelChapter {
         var lastError: Error = WebFetchError.emptyContent
         var detectedCharset = fallbackCharset ?? "utf-8"
+        let targetURL = URL(string: urlString)
+        let preferWebView = allowWebViewFallback && (targetURL.map { shouldPreferWebView(for: $0) } ?? false)
 
-        do {
-            let page = try await fetchHTML(urlString: urlString, referer: referer, fallbackCharset: fallbackCharset)
-            detectedCharset = page.charset
-            if let chapter = NovelExtractor.extractChapter(
-                fromHTML: page.html,
-                url: page.finalURL,
-                charset: page.charset,
-                customFilters: customFilters
-            ), !chapter.blocks.isEmpty, chapter.cnCount >= 60 {
-                return chapter
+        if !preferWebView {
+            do {
+                let page = try await fetchHTML(urlString: urlString, referer: referer, fallbackCharset: fallbackCharset)
+                detectedCharset = page.charset
+                if let chapter = NovelExtractor.extractChapter(
+                    fromHTML: page.html,
+                    url: page.finalURL,
+                    charset: page.charset,
+                    customFilters: customFilters
+                ), !chapter.blocks.isEmpty, chapter.cnCount >= 60 {
+                    return chapter
+                }
+            } catch let error as WebFetchError {
+                lastError = error
+                // 若明确被验证页拦截且不允许 WebView 回退，直接上抛交由用户弹窗验证
+                if case .verificationRequired = error, !allowWebViewFallback {
+                    throw error
+                }
+            } catch {
+                lastError = error
             }
-        } catch {
-            lastError = error
         }
 
-        guard allowWebViewFallback, let targetURL = URL(string: urlString) else {
+        guard allowWebViewFallback, let targetURL else {
             throw lastError
         }
 
-        let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: targetURL, timeout: 15)
+        let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: targetURL, referer: referer, timeout: 15)
+        if Self.isVerificationGate(html: rendered.html, statusCode: 200, finalURL: rendered.finalURL) {
+            if let host = targetURL.host { markHostPrefersWebView(host) }
+            throw WebFetchError.verificationRequired(rendered.finalURL.isEmpty ? urlString : rendered.finalURL)
+        }
         if let chapter = NovelExtractor.extractChapter(
             fromHTML: rendered.html,
             url: rendered.finalURL,
             charset: rendered.charset.isEmpty ? detectedCharset : rendered.charset,
             customFilters: customFilters
         ), !chapter.blocks.isEmpty {
+            if let host = targetURL.host { markHostPrefersWebView(host) }
             return chapter
         }
         throw lastError
@@ -195,6 +315,15 @@ public final class WebPageFetcher: @unchecked Sendable {
         customFilters: [String],
         allowWebViewFallback: Bool
     ) async throws -> FetchedPage {
+        let targetURL = URL(string: urlString)
+        if allowWebViewFallback, let targetURL, shouldPreferWebView(for: targetURL) {
+            let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: targetURL, referer: referer, timeout: 15)
+            if Self.isVerificationGate(html: rendered.html, statusCode: 200, finalURL: rendered.finalURL) {
+                throw WebFetchError.verificationRequired(rendered.finalURL.isEmpty ? urlString : rendered.finalURL)
+            }
+            return rendered
+        }
+
         do {
             let page = try await fetchHTML(urlString: urlString, referer: referer, fallbackCharset: fallbackCharset)
             if let chap = NovelExtractor.extractChapter(
@@ -205,13 +334,21 @@ public final class WebPageFetcher: @unchecked Sendable {
             ), !chap.blocks.isEmpty {
                 return page
             }
-            if allowWebViewFallback, let url = URL(string: urlString) {
-                return try await HiddenWebFetcher.shared.fetchRenderedHTML(url: url, timeout: 15)
+            if allowWebViewFallback, let url = targetURL {
+                let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 15)
+                if Self.isVerificationGate(html: rendered.html, statusCode: 200, finalURL: rendered.finalURL) {
+                    throw WebFetchError.verificationRequired(rendered.finalURL.isEmpty ? urlString : rendered.finalURL)
+                }
+                return rendered
             }
             return page
         } catch {
-            if allowWebViewFallback, let url = URL(string: urlString) {
-                return try await HiddenWebFetcher.shared.fetchRenderedHTML(url: url, timeout: 15)
+            if allowWebViewFallback, let url = targetURL {
+                let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: url, referer: referer, timeout: 15)
+                if Self.isVerificationGate(html: rendered.html, statusCode: 200, finalURL: rendered.finalURL) {
+                    throw WebFetchError.verificationRequired(rendered.finalURL.isEmpty ? urlString : rendered.finalURL)
+                }
+                return rendered
             }
             throw error
         }
@@ -307,36 +444,49 @@ public final class WebPageFetcher: @unchecked Sendable {
 
             let referer = activePage.finalURL
             let charset = fallbackCharset
-            let chunkSize = 4
+            // 礼貌降频：并发上限 2 + 批次间隔，避免触发网站防刷风控
+            let chunkSize = 2
             var cursor = 0
             while cursor < pendingIndices.count {
                 let end = min(pendingIndices.count, cursor + chunkSize)
                 let batch = Array(pendingIndices[cursor..<end])
                 cursor = end
 
-                let batchResults = await withTaskGroup(of: (Int, [TocItem]).self) { group in
+                let batchResults = await withTaskGroup(of: (Int, [TocItem], Bool).self) { group in
                     for entry in batch {
                         group.addTask { [weak self] in
-                            guard let self else { return (entry.index, []) }
-                            guard let fetched = try? await self.fetchHTML(
-                                urlString: entry.url,
-                                referer: referer,
-                                fallbackCharset: charset
-                            ) else {
-                                return (entry.index, [])
+                            guard let self else { return (entry.index, [], false) }
+                            do {
+                                let fetched = try await self.fetchHTML(
+                                    urlString: entry.url,
+                                    referer: referer,
+                                    fallbackCharset: charset
+                                )
+                                return (entry.index, TocExtractor.extractToc(fromHTML: fetched.html, baseURL: fetched.finalURL), false)
+                            } catch WebFetchError.verificationRequired {
+                                return (entry.index, [], true)
+                            } catch {
+                                return (entry.index, [], false)
                             }
-                            return (entry.index, TocExtractor.extractToc(fromHTML: fetched.html, baseURL: fetched.finalURL))
                         }
                     }
-                    var out: [(Int, [TocItem])] = []
-                    for await pair in group {
-                        out.append(pair)
+                    var out: [(Int, [TocItem], Bool)] = []
+                    for await triple in group {
+                        out.append(triple)
                     }
                     return out
                 }
 
-                for (idx, items) in batchResults where !items.isEmpty {
-                    pagesByIndex[idx] = items
+                var hitVerification = false
+                for (idx, items, verifiedBlocked) in batchResults {
+                    if verifiedBlocked { hitVerification = true }
+                    if !items.isEmpty {
+                        pagesByIndex[idx] = items
+                    }
+                }
+                if hitVerification { break }
+                if cursor < pendingIndices.count {
+                    try? await Task.sleep(nanoseconds: 280_000_000)
                 }
             }
 
@@ -388,6 +538,7 @@ public final class WebPageFetcher: @unchecked Sendable {
                 referer = fetched.finalURL
                 guard let following = pageAnalysis.nextPageURL else { break }
                 nextURL = following
+                try? await Task.sleep(nanoseconds: 220_000_000)
             }
 
             let merged = TocExtractor.mergePaginatedTocPages(collectedPages)

@@ -86,4 +86,36 @@ final class BookshelfAndSettingsTests: XCTestCase {
         XCTAssertEqual(book.unreadChapterCount, 4)
         XCTAssertNotNil(book.lastCheckedAt)
     }
+
+    func testVerificationGateDetectionAndFalsePositiveGuard() {
+        let cfHTML = """
+        <!DOCTYPE html><html><head><title>Just a moment...</title></head>
+        <body><div class="cf-turnstile"></div><p>Enable JavaScript and cookies to continue</p></body></html>
+        """
+        XCTAssertTrue(WebPageFetcher.isVerificationGate(html: cfHTML, statusCode: 403, finalURL: "https://novel.example.com/1.html"))
+
+        let cnCaptchaHTML = """
+        <!DOCTYPE html><html><head><title>安全验证</title></head>
+        <body><div>访问过于频繁，请完成人机验证后继续阅读</div></body></html>
+        """
+        XCTAssertTrue(WebPageFetcher.isVerificationGate(html: cnCaptchaHTML, statusCode: 200, finalURL: "https://novel.example.com/2.html"))
+
+        // 正常小说正文即便在剧情对话中提到“人机验证”，也不应误判为验证拦截页
+        let paragraphs = (1...8).map { idx in
+            "<p>第\(idx)段：夜风拂过长街，林渊一边翻看古籍，一边笑着对同伴说刚才那个机关简直像现代网站的人机验证一样麻烦，但只要按部就班解开符阵便能顺利通过。</p>"
+        }.joined(separator: "\n")
+        let normalNovelHTML = """
+        <!DOCTYPE html><html><head><title>第十章 机关古阵 - 测试小说</title></head>
+        <body><h1>第十章 机关古阵</h1><div id="content">\(paragraphs)</div></body></html>
+        """
+        XCTAssertFalse(WebPageFetcher.isVerificationGate(html: normalNovelHTML, statusCode: 200, finalURL: "https://novel.example.com/10.html"))
+    }
+
+    func testWebViewPreferredHostMemory() throws {
+        let fetcher = WebPageFetcher()
+        let url = try XCTUnwrap(URL(string: "https://guarded.example.com/book/1/2.html"))
+        XCTAssertFalse(fetcher.shouldPreferWebView(for: url))
+        fetcher.markHostPrefersWebView("GUARDED.EXAMPLE.COM")
+        XCTAssertTrue(fetcher.shouldPreferWebView(for: url))
+    }
 }

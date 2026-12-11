@@ -52,10 +52,10 @@ public final class OfflineCacheService: ObservableObject {
         return chapter
     }
 
-    /// 后台静默预加载从 startChapter 起算的后续 count 章（默认 2 章）
+    /// 后台静默预加载从 startChapter 起算的后续 count 章（默认 1 章，延迟礼貌抓取，避免瞬时并发触发人机验证）
     public func prefetchUpcoming(
         from startChapter: NovelChapter,
-        count: Int = 2,
+        count: Int = 1,
         bookID: String,
         customFilters: [String]
     ) {
@@ -65,12 +65,23 @@ public final class OfflineCacheService: ObservableObject {
         let charset = startChapter.charset
 
         Task(priority: .utility) { [weak self] in
-            guard let self else { return }
+            // 错峰等待 1.2 秒，避免与首章加载 / 目录检查撞车触发风控
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled else { return }
             var cursor = startNext
             var currentReferer = referer
             var remaining = count
 
             while remaining > 0 && !cursor.isEmpty && !Task.isCancelled {
+                if await self.database.isChapterCached(url: cursor) {
+                    if let cached = await self.database.loadCachedChapter(url: cursor) {
+                        currentReferer = cached.url
+                        cursor = cached.nextURL
+                        remaining -= 1
+                        continue
+                    }
+                }
+
                 let key = NovelChapter.normalizeURLKey(cursor) ?? cursor
                 let alreadyBusy = self.inFlightURLs.contains(key)
                 if alreadyBusy { break }
@@ -88,6 +99,12 @@ public final class OfflineCacheService: ObservableObject {
                     currentReferer = chap.url
                     cursor = chap.nextURL
                     remaining -= 1
+                    if remaining > 0 {
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                    }
+                } catch WebFetchError.verificationRequired {
+                    // 遇到人机验证立即停止后台预加载，避免持续重试加重风控
+                    break
                 } catch {
                     break
                 }
@@ -244,50 +261,37 @@ public final class OfflineCacheService: ObservableObject {
         progress?.completed = completed
         progress?.skippedCached = skipped
 
-        // 礼貌并发度 = 2，兼顾速度与避免触发小说站限流
-        let chunkSize = 2
-        var idx = 0
-        while idx < pending.count && !Task.isCancelled {
-            let end = min(pending.count, idx + chunkSize)
-            let batch = Array(pending[idx..<end])
-            idx = end
-
-            if let first = batch.first {
-                progress?.currentTitle = converter.convert(first.title, mode: .tw2sp, convertQuotes: true)
-            }
-
-            let fetcher = self.fetcher
-            let database = self.database
-            let results = await withTaskGroup(of: Bool.self) { group in
-                for item in batch {
-                    group.addTask {
-                        guard !Task.isCancelled else { return false }
-                        do {
-                            let chap = try await fetcher.fetchAndExtractChapter(
-                                urlString: item.url,
-                                referer: referer,
-                                customFilters: customFilters,
-                                allowWebViewFallback: false
-                            )
-                            await database.saveCachedChapter(chap, bookID: bookID)
-                            return true
-                        } catch {
-                            return false
-                        }
-                    }
-                }
-                var outcomes: [Bool] = []
-                for await ok in group {
-                    outcomes.append(ok)
-                }
-                return outcomes
-            }
-
-            for ok in results {
-                if ok { completed += 1 } else { failed += 1 }
+        // 礼貌串行 + 间隔，兼顾稳定性与避免触发小说站防刷/人机验证
+        var hitVerificationGate = false
+        for item in pending {
+            if Task.isCancelled { break }
+            progress?.currentTitle = converter.convert(item.title, mode: .tw2sp, convertQuotes: true)
+            do {
+                let chap = try await fetcher.fetchAndExtractChapter(
+                    urlString: item.url,
+                    referer: referer,
+                    customFilters: customFilters,
+                    allowWebViewFallback: false
+                )
+                await database.saveCachedChapter(chap, bookID: bookID)
+                completed += 1
+            } catch WebFetchError.verificationRequired {
+                failed += 1
+                hitVerificationGate = true
+                progress?.failed = failed
+                progress?.currentTitle = "网站触发人机验证，已暂停批量缓存"
+                break
+            } catch {
+                failed += 1
             }
             progress?.completed = completed
             progress?.failed = failed
+            if !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 380_000_000)
+            }
+        }
+        if hitVerificationGate {
+            lastFinishedMessage = "《\(bookTitle)》因网站触发人机验证已暂停：已缓存 \(completed) 章"
         }
     }
 

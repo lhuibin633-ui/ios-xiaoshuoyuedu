@@ -214,7 +214,8 @@ struct ScrollReaderView: UIViewRepresentable {
                   !parent.nextLoadFailed,
                   scrollView.bounds.height > 100 else { return }
             let remaining = scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height
-            if remaining < 1400 {
+            // 仅在剩余内容不足约一屏（或超短章）时才自动拉取下一章，避免一进章节就立刻连发请求
+            if remaining < 850 {
                 DispatchQueue.main.async { [weak self] in
                     self?.parent.onNeedAppendNext()
                 }
@@ -494,7 +495,7 @@ struct ScrollReaderView: UIViewRepresentable {
             let shouldAppend = parent.hasNextChapter
                 && !parent.isLoadingNext
                 && !parent.nextLoadFailed
-                && (scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height) < 1400
+                && (scrollView.contentSize.height - scrollView.contentOffset.y - scrollView.bounds.height) < 900
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

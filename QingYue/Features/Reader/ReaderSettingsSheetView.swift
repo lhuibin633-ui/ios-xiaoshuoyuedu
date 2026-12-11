@@ -129,7 +129,7 @@ struct ReaderSettingsSheetView: View {
                 .foregroundStyle(theme.titleColor)
                 .tint(theme.accentColor)
 
-                Toggle("后台静默预加载后续 2 章", isOn: Binding(
+                Toggle("后台礼貌预加载下 1 章", isOn: Binding(
                     get: { settingsStore.settings.autoPreload },
                     set: { val in settingsStore.update { $0.autoPreload = val } }
                 ))
