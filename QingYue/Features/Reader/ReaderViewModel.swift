@@ -12,6 +12,13 @@ enum ReaderPanel: String, Identifiable {
     var id: String { rawValue }
 }
 
+struct ParagraphActionTarget: Identifiable, Equatable {
+    let id = UUID()
+    let chapterURL: String
+    let blockIndex: Int
+    let text: String
+}
+
 enum SleepTimerOption: Equatable, Hashable, Identifiable {
     case off
     case minutes(Int)
@@ -58,6 +65,8 @@ final class ReaderViewModel: ObservableObject {
     @Published var activePanel: ReaderPanel?
     @Published var toastMessage: String?
     @Published var pendingVerification: VerificationRequest?
+    @Published var selectedParagraph: ParagraphActionTarget?
+    @Published var brightnessOverlayText: String?
 
     // 滚动模式同步令牌
     @Published private(set) var scrollResetToken: Int = 0
@@ -108,6 +117,7 @@ final class ReaderViewModel: ObservableObject {
     private var ttsBlockIndexMap: [Int] = []
     private var saveProgressTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var brightnessOverlayTask: Task<Void, Never>?
     private var sleepTimerTask: Task<Void, Never>?
     private var preloadMemoryTask: Task<Void, Never>?
     private var pendingVerificationRetry: (() async -> Void)?
@@ -314,6 +324,7 @@ final class ReaderViewModel: ObservableObject {
         isClosed = true
         isAutoScrolling = false
         saveProgressTask?.cancel()
+        brightnessOverlayTask?.cancel()
         sleepTimerTask?.cancel()
         preloadMemoryTask?.cancel()
         pendingVerification = nil
@@ -900,6 +911,72 @@ final class ReaderViewModel: ObservableObject {
 
     func bumpContentRevision() {
         contentRevision += 1
+    }
+
+    // MARK: - 长按段落快捷操作与手感微调
+
+    func presentParagraphActions(chapterURL: String, blockIndex: Int, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        selectedParagraph = ParagraphActionTarget(
+            chapterURL: chapterURL,
+            blockIndex: blockIndex,
+            text: trimmed
+        )
+    }
+
+    func copySelectedParagraph() {
+        guard let target = selectedParagraph else { return }
+        UIPasteboard.general.string = target.text
+        selectedParagraph = nil
+        showToast("已复制该段文字")
+    }
+
+    func startTTSFromSelectedParagraph() {
+        guard let target = selectedParagraph else { return }
+        selectedParagraph = nil
+        if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, target.chapterURL) }) {
+            activeChapterIndex = idx
+        }
+        dismissHUDAndPanels()
+        startTTS(fromBlockIndex: target.blockIndex)
+        showToast("已从选中段落开始听书")
+    }
+
+    func blockSelectedParagraph() async {
+        guard let target = selectedParagraph else { return }
+        selectedParagraph = nil
+        var rules = settingsStore.settings.customFilters
+        if !rules.contains(target.text) {
+            rules.append(target.text)
+        }
+        await applyCustomFilters(rules.joined(separator: "\n"))
+    }
+
+    func adjustBrightnessByDrag(delta: Double) {
+        let next = max(35, min(100, settingsStore.settings.brightness + delta))
+        settingsStore.update { $0.brightness = next }
+        brightnessOverlayText = "阅读亮度 \(Int(next.rounded()))%"
+        brightnessOverlayTask?.cancel()
+        brightnessOverlayTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled else { return }
+            self?.brightnessOverlayText = nil
+        }
+    }
+
+    func resetTypographyDefaults() {
+        settingsStore.update {
+            $0.fontFamily = .pingfang
+            $0.fontSize = 19
+            $0.fontBold = false
+            $0.letterSpacing = 0.4
+            $0.lineHeight = 1.85
+            $0.paragraphSpacing = 0.85
+            $0.paddingX = 20
+            $0.textIndent = true
+        }
+        showToast("已恢复默认舒适排版")
     }
 
     // MARK: - 目录与缓存统计

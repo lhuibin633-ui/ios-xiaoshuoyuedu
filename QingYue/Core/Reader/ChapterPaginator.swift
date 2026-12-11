@@ -68,7 +68,8 @@ public enum ChapterPaginator {
 
         let titleFont = settings.fontFamily.uiFont(size: titleSize, bold: true)
         let metaFont = UIFont.systemFont(ofSize: 12, weight: .medium)
-        let bodyFont = settings.fontFamily.uiFont(size: bodySize, bold: false)
+        let bodyFont = settings.fontFamily.uiFont(size: bodySize, bold: settings.fontBold)
+        let kern = CGFloat(max(0, min(2.5, settings.letterSpacing)))
 
         let titlePara = NSMutableParagraphStyle()
         titlePara.lineHeightMultiple = 1.38
@@ -151,6 +152,7 @@ public enum ChapterPaginator {
                     .font: bodyFont,
                     .foregroundColor: theme.uiTextColor,
                     .paragraphStyle: bodyPara,
+                    .kern: kern,
                 ]))
                 let highlightLen = (converted as NSString).length
                 if highlightLen > 0 {

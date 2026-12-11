@@ -45,7 +45,7 @@ struct ReaderSettingsSheetView: View {
 
                 Divider().overlay(theme.borderColor)
 
-                // 翻页方式
+                // 翻页方式与手感
                 VStack(alignment: .leading, spacing: 8) {
                     Text("翻页方式（夸克双模式）")
                         .font(.caption.weight(.semibold))
@@ -54,6 +54,41 @@ struct ReaderSettingsSheetView: View {
                         viewModel.switchPageMode(to: mode)
                     }
                 }
+
+                if settingsStore.settings.pageMode == .paged {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("翻页动效（仿真卷页 / 平滑 / 瞬切）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.mutedColor)
+                        segmentedRow(items: PageTurnStyle.allCases, selected: settingsStore.settings.pageTurnStyle, label: \.label) { style in
+                            settingsStore.update { $0.pageTurnStyle = style }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("单手点击热区（单手模式点左侧也可下翻）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.mutedColor)
+                        segmentedRow(items: TapZoneLayout.allCases, selected: settingsStore.settings.tapZoneLayout, label: \.label) { layout in
+                            settingsStore.update { $0.tapZoneLayout = layout }
+                        }
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { settingsStore.settings.hapticFeedback },
+                    set: { val in settingsStore.update { $0.hapticFeedback = val } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("翻页与交互震动触感")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(theme.titleColor)
+                        Text("翻页轻触感、跨章与长按段落微震动反馈")
+                            .font(.caption2)
+                            .foregroundStyle(theme.mutedColor)
+                    }
+                }
+                .tint(theme.accentColor)
 
                 Toggle(isOn: Binding(
                     get: { settingsStore.settings.volumeKeyPaging },
@@ -75,15 +110,31 @@ struct ReaderSettingsSheetView: View {
 
                 Divider().overlay(theme.borderColor)
 
-                // 字体选择
+                // 字体选择与排版精调
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("iPhone 原生中文字体")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.mutedColor)
+                    HStack {
+                        Text("iPhone 原生中文字体")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.mutedColor)
+                        Spacer()
+                        Button("恢复默认排版") {
+                            viewModel.resetTypographyDefaults()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.accentColor)
+                    }
                     segmentedRow(items: ReaderFontFamily.allCases, selected: settingsStore.settings.fontFamily, label: \.displayName) { font in
                         settingsStore.update { $0.fontFamily = font }
                     }
                 }
+
+                Toggle("正文适当加粗（暗色/OLED 屏幕更清晰）", isOn: Binding(
+                    get: { settingsStore.settings.fontBold },
+                    set: { val in settingsStore.update { $0.fontBold = val } }
+                ))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(theme.titleColor)
+                .tint(theme.accentColor)
 
                 stepperRow(
                     title: "字号大小",
@@ -92,6 +143,15 @@ struct ReaderSettingsSheetView: View {
                     incLabel: "A+",
                     onDec: { settingsStore.update { $0.fontSize = max(14, $0.fontSize - 1) } },
                     onInc: { settingsStore.update { $0.fontSize = min(30, $0.fontSize + 1) } }
+                )
+
+                stepperRow(
+                    title: "字间距",
+                    valueText: String(format: "%.1f", settingsStore.settings.letterSpacing),
+                    decLabel: "紧",
+                    incLabel: "宽",
+                    onDec: { settingsStore.update { $0.letterSpacing = max(0.0, (($0.letterSpacing - 0.2) * 10).rounded() / 10) } },
+                    onInc: { settingsStore.update { $0.letterSpacing = min(2.4, (($0.letterSpacing + 0.2) * 10).rounded() / 10) } }
                 )
 
                 stepperRow(

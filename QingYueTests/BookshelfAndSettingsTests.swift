@@ -36,6 +36,11 @@ final class BookshelfAndSettingsTests: XCTestCase {
         XCTAssertEqual(decoded.pageMode, .paged)
         XCTAssertEqual(decoded.fontSize, 22)
         XCTAssertTrue(decoded.keepScreenOn)
+        XCTAssertEqual(decoded.pageTurnStyle, .slide)
+        XCTAssertEqual(decoded.tapZoneLayout, .standard)
+        XCTAssertTrue(decoded.hapticFeedback)
+        XCTAssertFalse(decoded.fontBold)
+        XCTAssertEqual(decoded.letterSpacing, 0.4, accuracy: 0.001)
         XCTAssertEqual(decoded.customFilters, ["测试广告"])
     }
 

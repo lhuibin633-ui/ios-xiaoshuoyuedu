@@ -16,6 +16,38 @@ public enum PageMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// 左右分页翻页动画风格
+public enum PageTurnStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case slide
+    case curl
+    case instant
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .slide: return "平滑滑动"
+        case .curl: return "仿真卷页"
+        case .instant: return "极速瞬切"
+        }
+    }
+}
+
+/// 左右分页点击热区模式
+public enum TapZoneLayout: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standard
+    case oneHandNext
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .standard: return "左退右进"
+        case .oneHandNext: return "单手全屏下翻"
+        }
+    }
+}
+
 /// iPhone 原生中文字体族
 public enum ReaderFontFamily: String, Codable, CaseIterable, Identifiable, Sendable {
     case pingfang
@@ -117,6 +149,9 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var convertMode: ConvertMode = .tw2sp
     public var convertQuotes: Bool = true
     public var pageMode: PageMode = .scroll
+    public var pageTurnStyle: PageTurnStyle = .slide
+    public var tapZoneLayout: TapZoneLayout = .standard
+    public var hapticFeedback: Bool = true
     public var themeID: ReaderThemeID = .parchment
     public var followSystemDark: Bool = true
     /// 35 ~ 100，用于夜间低于系统最低亮度的柔和遮罩
@@ -124,6 +159,10 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var fontFamily: ReaderFontFamily = .pingfang
     /// 14 ~ 30 pt
     public var fontSize: Double = 19
+    /// 正文加粗（暗色/OLED 屏幕更清晰省眼）
+    public var fontBold: Bool = false
+    /// 0.0 ~ 2.5 pt 字间距（默认 0.4pt 提升中文呼吸感）
+    public var letterSpacing: Double = 0.4
     /// 1.35 ~ 2.45 倍
     public var lineHeight: Double = 1.85
     /// 0.35 ~ 1.80 em
@@ -152,11 +191,16 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         case convertMode
         case convertQuotes
         case pageMode
+        case pageTurnStyle
+        case tapZoneLayout
+        case hapticFeedback
         case themeID
         case followSystemDark
         case brightness
         case fontFamily
         case fontSize
+        case fontBold
+        case letterSpacing
         case lineHeight
         case paragraphSpacing
         case paddingX
@@ -179,11 +223,16 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         convertMode = try c.decodeIfPresent(ConvertMode.self, forKey: .convertMode) ?? .tw2sp
         convertQuotes = try c.decodeIfPresent(Bool.self, forKey: .convertQuotes) ?? true
         pageMode = try c.decodeIfPresent(PageMode.self, forKey: .pageMode) ?? .scroll
+        pageTurnStyle = try c.decodeIfPresent(PageTurnStyle.self, forKey: .pageTurnStyle) ?? .slide
+        tapZoneLayout = try c.decodeIfPresent(TapZoneLayout.self, forKey: .tapZoneLayout) ?? .standard
+        hapticFeedback = try c.decodeIfPresent(Bool.self, forKey: .hapticFeedback) ?? true
         themeID = try c.decodeIfPresent(ReaderThemeID.self, forKey: .themeID) ?? .parchment
         followSystemDark = try c.decodeIfPresent(Bool.self, forKey: .followSystemDark) ?? true
         brightness = try c.decodeIfPresent(Double.self, forKey: .brightness) ?? 100
         fontFamily = try c.decodeIfPresent(ReaderFontFamily.self, forKey: .fontFamily) ?? .pingfang
         fontSize = try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 19
+        fontBold = try c.decodeIfPresent(Bool.self, forKey: .fontBold) ?? false
+        letterSpacing = try c.decodeIfPresent(Double.self, forKey: .letterSpacing) ?? 0.4
         lineHeight = try c.decodeIfPresent(Double.self, forKey: .lineHeight) ?? 1.85
         paragraphSpacing = try c.decodeIfPresent(Double.self, forKey: .paragraphSpacing) ?? 0.85
         paddingX = try c.decodeIfPresent(Double.self, forKey: .paddingX) ?? 20

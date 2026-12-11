@@ -2,8 +2,10 @@ import CoreText
 import SwiftUI
 import UIKit
 
-/// 基于 UIPageViewController + CoreText 的左右滑动 / 分区点击分页阅读器
-/// 点击分区：左 30% 上一页 · 中 40% 唤出/收起 HUD · 右 30% 下一页
+/// 基于 UIPageViewController + CoreText 的左右分页阅读器
+/// - 支持平滑滑动 / 仿真卷页 / 极速无动画瞬切三种翻页手感
+/// - 支持「左退右进」与「单手全屏下翻」点击热区
+/// - 支持左侧边缘上下滑无级调节亮度、长按任意段落快捷操作与细腻触感反馈
 struct PagedReaderView: UIViewControllerRepresentable {
     let chapter: NovelChapter
     let settings: ReaderSettings
@@ -21,13 +23,15 @@ struct PagedReaderView: UIViewControllerRepresentable {
     let onDismissHUD: () -> Void
     let onRequestNextChapter: () -> Void
     let onRequestPrevChapter: () -> Void
+    let onLongPressParagraph: (Int, String) -> Void
+    let onBrightnessSlide: (Double) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     func makeUIViewController(context: Context) -> PagedContainerViewController {
-        let controller = PagedContainerViewController()
+        let controller = PagedContainerViewController(isCurl: settings.pageTurnStyle == .curl)
         controller.delegateCoordinator = context.coordinator
         context.coordinator.container = controller
         controller.applyTheme(theme)
@@ -37,7 +41,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: PagedContainerViewController, context: Context) {
         context.coordinator.parent = self
         uiViewController.applyTheme(theme)
-        context.coordinator.sync(with: self)
+        let styleSwitched = uiViewController.ensureTransitionStyle(isCurl: settings.pageTurnStyle == .curl)
+        context.coordinator.sync(with: self, forceRedisplay: styleSwitched)
     }
 
     private struct LayoutSignature: Equatable {
@@ -52,6 +57,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
         let convertQuotes: Bool
         let fontFamily: ReaderFontFamily
         let fontSize: Double
+        let fontBold: Bool
+        let letterSpacing: Double
         let lineHeight: Double
         let paragraphSpacing: Double
         let paddingX: Double
@@ -71,9 +78,20 @@ struct PagedReaderView: UIViewControllerRepresentable {
         private var lastCommandToken: Int = -1
         private var lastHighlightBlock: Int = -1
         private var currentTextRectSize: CGSize = .zero
+        private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+        private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
 
         init(parent: PagedReaderView) {
             self.parent = parent
+        }
+
+        private func triggerPageHaptic(crossChapter: Bool = false) {
+            guard parent.settings.hapticFeedback else { return }
+            if crossChapter {
+                mediumHaptic.impactOccurred(intensity: 0.65)
+            } else {
+                lightHaptic.impactOccurred(intensity: 0.42)
+            }
         }
 
         func handleViewportSizeChanged(_ containerSize: CGSize, safeInsets: UIEdgeInsets) {
@@ -86,11 +104,11 @@ struct PagedReaderView: UIViewControllerRepresentable {
             )
             if abs(textSize.width - currentTextRectSize.width) > 1 || abs(textSize.height - currentTextRectSize.height) > 1 {
                 currentTextRectSize = textSize
-                sync(with: parent)
+                sync(with: parent, forceRedisplay: false)
             }
         }
 
-        func sync(with state: PagedReaderView) {
+        func sync(with state: PagedReaderView, forceRedisplay: Bool = false) {
             guard let container else { return }
             let size = currentTextRectSize
             guard size.width >= 160 && size.height >= 180 else { return }
@@ -107,6 +125,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
                 convertQuotes: state.settings.convertQuotes,
                 fontFamily: state.settings.fontFamily,
                 fontSize: state.settings.fontSize,
+                fontBold: state.settings.fontBold,
+                letterSpacing: state.settings.letterSpacing,
                 lineHeight: state.settings.lineHeight,
                 paragraphSpacing: state.settings.paragraphSpacing,
                 paddingX: state.settings.paddingX,
@@ -151,6 +171,10 @@ struct PagedReaderView: UIViewControllerRepresentable {
                 return
             }
 
+            if forceRedisplay {
+                displayPage(index: currentIndex, animated: false, container: container, notifyParent: false)
+            }
+
             if state.commandToken != lastCommandToken {
                 lastCommandToken = state.commandToken
                 let consumedRatio = state.consumeTargetRatio()
@@ -159,7 +183,8 @@ struct PagedReaderView: UIViewControllerRepresentable {
                     ? Int((consumedRatio * Double(max(0, count - 1))).rounded())
                     : state.requestedPageIndex
                 if target != currentIndex {
-                    displayPage(index: target, animated: state.animateCommand, container: container, notifyParent: true)
+                    let shouldAnimate = state.animateCommand && state.settings.pageTurnStyle != .instant
+                    displayPage(index: target, animated: shouldAnimate, container: container, notifyParent: true)
                 }
             }
 
@@ -197,7 +222,14 @@ struct PagedReaderView: UIViewControllerRepresentable {
                 content: content,
                 insets: insets,
                 theme: parent.theme,
-                highlightRange: hl
+                highlightRange: hl,
+                onLongPressParagraph: { [weak self] blockIdx, text in
+                    guard let self else { return }
+                    if self.parent.settings.hapticFeedback {
+                        self.mediumHaptic.impactOccurred(intensity: 0.7)
+                    }
+                    self.parent.onLongPressParagraph(blockIdx, text)
+                }
             )
         }
 
@@ -220,30 +252,49 @@ struct PagedReaderView: UIViewControllerRepresentable {
                 parent.onDismissHUD()
                 return
             }
-            if ratio < 0.30 {
-                goPrev()
-            } else if ratio > 0.70 {
-                goNext()
-            } else {
-                parent.onTapCenter()
+            switch parent.settings.tapZoneLayout {
+            case .standard:
+                if ratio < 0.30 {
+                    goPrev()
+                } else if ratio > 0.70 {
+                    goNext()
+                } else {
+                    parent.onTapCenter()
+                }
+            case .oneHandNext:
+                if ratio >= 0.33 && ratio <= 0.67 {
+                    parent.onTapCenter()
+                } else {
+                    goNext()
+                }
             }
+        }
+
+        func handleBrightnessDrag(delta: Double) {
+            parent.onBrightnessSlide(delta)
         }
 
         func goNext() {
             guard let container else { return }
             let count = paginated?.pageCount ?? 1
+            let shouldAnimate = parent.settings.pageTurnStyle != .instant
             if currentIndex < count - 1 {
-                displayPage(index: currentIndex + 1, animated: true, container: container, notifyParent: true)
+                triggerPageHaptic(crossChapter: false)
+                displayPage(index: currentIndex + 1, animated: shouldAnimate, container: container, notifyParent: true)
             } else {
+                triggerPageHaptic(crossChapter: true)
                 parent.onRequestNextChapter()
             }
         }
 
         func goPrev() {
             guard let container else { return }
+            let shouldAnimate = parent.settings.pageTurnStyle != .instant
             if currentIndex > 0 {
-                displayPage(index: currentIndex - 1, animated: true, container: container, notifyParent: true)
+                triggerPageHaptic(crossChapter: false)
+                displayPage(index: currentIndex - 1, animated: shouldAnimate, container: container, notifyParent: true)
             } else {
+                triggerPageHaptic(crossChapter: true)
                 parent.onRequestPrevChapter()
             }
         }
@@ -286,6 +337,9 @@ struct PagedReaderView: UIViewControllerRepresentable {
             guard completed, let vc = pageViewController.viewControllers?.first as? ReaderPageViewController else {
                 return
             }
+            if vc.pageIndex != currentIndex {
+                triggerPageHaptic(crossChapter: false)
+            }
             currentIndex = vc.pageIndex
             let count = paginated?.pageCount ?? 1
             parent.onPageStateChanged(currentIndex, count)
@@ -299,8 +353,10 @@ struct PagedReaderView: UIViewControllerRepresentable {
             guard !parent.isHUDOpen else { return }
             let count = paginated?.pageCount ?? 1
             if isForward && panStartPageIndex >= count - 1 && currentIndex >= count - 1 {
+                triggerPageHaptic(crossChapter: true)
                 parent.onRequestNextChapter()
             } else if !isForward && panStartPageIndex <= 0 && currentIndex <= 0 {
+                triggerPageHaptic(crossChapter: true)
                 parent.onRequestPrevChapter()
             }
         }
@@ -308,33 +364,83 @@ struct PagedReaderView: UIViewControllerRepresentable {
 }
 
 final class PagedContainerViewController: UIViewController, UIGestureRecognizerDelegate {
-    let pageVC = UIPageViewController(
-        transitionStyle: .scroll,
-        navigationOrientation: .horizontal,
-        options: [.interPageSpacing: 18]
-    )
+    private(set) var pageVC: UIPageViewController
+    private var currentIsCurl: Bool
     weak var delegateCoordinator: PagedReaderView.Coordinator?
+
+    private enum PanMode {
+        case undetermined
+        case brightness
+        case horizontal
+    }
+
+    private var panMode: PanMode = .undetermined
+    private var panStartPoint: CGPoint = .zero
+    private var lastPanY: CGFloat = 0
+
+    init(isCurl: Bool) {
+        self.currentIsCurl = isCurl
+        self.pageVC = Self.makePageViewController(isCurl: isCurl)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private static func makePageViewController(isCurl: Bool) -> UIPageViewController {
+        let controller = UIPageViewController(
+            transitionStyle: isCurl ? .pageCurl : .scroll,
+            navigationOrientation: .horizontal,
+            options: isCurl ? nil : [.interPageSpacing: 18]
+        )
+        // 禁用 pageCurl 默认内置单击翻页，统一交由自定义单手热区控制
+        controller.gestureRecognizers
+            .filter { $0 is UITapGestureRecognizer }
+            .forEach { $0.isEnabled = false }
+        return controller
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        pageVC.dataSource = delegateCoordinator
-        pageVC.delegate = delegateCoordinator
-        addChild(pageVC)
-        pageVC.view.frame = view.bounds
-        pageVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(pageVC.view)
-        pageVC.didMove(toParent: self)
+        mountPageVC()
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
         tap.delegate = self
         view.addGestureRecognizer(tap)
 
-        // 章节首页向右滑 / 末页向左滑跨章衔接（同时支持慢速拖拽越界自动切章）
+        // 章节首页向右滑 / 末页向左滑跨章衔接 + 左侧边缘上下滑无级调节亮度
         let edgePan = UIPanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
         edgePan.cancelsTouchesInView = false
         edgePan.delegate = self
         view.addGestureRecognizer(edgePan)
+    }
+
+    private func mountPageVC() {
+        pageVC.dataSource = delegateCoordinator
+        pageVC.delegate = delegateCoordinator
+        addChild(pageVC)
+        pageVC.view.frame = view.bounds
+        pageVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(pageVC.view, at: 0)
+        pageVC.didMove(toParent: self)
+    }
+
+    @discardableResult
+    func ensureTransitionStyle(isCurl: Bool) -> Bool {
+        guard isCurl != currentIsCurl else { return false }
+        let bgColor = pageVC.view.backgroundColor
+        pageVC.willMove(toParent: nil)
+        pageVC.view.removeFromSuperview()
+        pageVC.removeFromParent()
+
+        currentIsCurl = isCurl
+        pageVC = Self.makePageViewController(isCurl: isCurl)
+        pageVC.view.backgroundColor = bgColor
+        mountPageVC()
+        return true
     }
 
     override func viewDidLayoutSubviews() {
@@ -354,16 +460,45 @@ final class PagedContainerViewController: UIViewController, UIGestureRecognizerD
     }
 
     @objc private func handleEdgePan(_ recognizer: UIPanGestureRecognizer) {
-        if recognizer.state == .began {
+        switch recognizer.state {
+        case .began:
+            panMode = .undetermined
+            panStartPoint = recognizer.location(in: view)
+            lastPanY = panStartPoint.y
             delegateCoordinator?.beginEdgePan()
-            return
+
+        case .changed:
+            let translation = recognizer.translation(in: view)
+            if panMode == .undetermined && (abs(translation.x) > 12 || abs(translation.y) > 12) {
+                if panStartPoint.x <= view.bounds.width * 0.18 && abs(translation.y) > abs(translation.x) * 1.5 {
+                    panMode = .brightness
+                } else {
+                    panMode = .horizontal
+                }
+            }
+            if panMode == .brightness {
+                let currentY = recognizer.location(in: view).y
+                let dy = lastPanY - currentY
+                lastPanY = currentY
+                if abs(dy) > 0.5 {
+                    delegateCoordinator?.handleBrightnessDrag(delta: Double(dy) * 0.35)
+                }
+            }
+
+        case .ended:
+            if panMode != .brightness {
+                let translation = recognizer.translation(in: view)
+                let velocity = recognizer.velocity(in: view)
+                if (abs(translation.x) > 48 || abs(velocity.x) > 450)
+                    && abs(translation.x) > abs(translation.y) * 1.25 {
+                    delegateCoordinator?.handleEdgeSwipe(isForward: translation.x < 0)
+                }
+            }
+            panMode = .undetermined
+
+        default:
+            panMode = .undetermined
         }
-        guard recognizer.state == .ended else { return }
-        let translation = recognizer.translation(in: view)
-        let velocity = recognizer.velocity(in: view)
-        guard abs(translation.x) > 48 || abs(velocity.x) > 450 else { return }
-        guard abs(translation.x) > abs(translation.y) * 1.25 else { return }
-        delegateCoordinator?.handleEdgeSwipe(isForward: translation.x < 0)
     }
 
     func gestureRecognizer(
@@ -380,14 +515,23 @@ private final class ReaderPageViewController: UIViewController {
     private let insets: UIEdgeInsets
     private let theme: ReaderTheme
     private var initialHighlight: NSRange?
+    private let onLongPressParagraph: (Int, String) -> Void
     private var canvasView: CoreTextCanvasView?
 
-    init(pageIndex: Int, content: ReaderPageContent, insets: UIEdgeInsets, theme: ReaderTheme, highlightRange: NSRange?) {
+    init(
+        pageIndex: Int,
+        content: ReaderPageContent,
+        insets: UIEdgeInsets,
+        theme: ReaderTheme,
+        highlightRange: NSRange?,
+        onLongPressParagraph: @escaping (Int, String) -> Void
+    ) {
         self.pageIndex = pageIndex
         self.content = content
         self.insets = insets
         self.theme = theme
         self.initialHighlight = highlightRange
+        self.onLongPressParagraph = onLongPressParagraph
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -401,11 +545,13 @@ private final class ReaderPageViewController: UIViewController {
         view.backgroundColor = theme.uiBackgroundColor
 
         switch content {
-        case .text(let attributedText, _):
+        case .text(let attributedText, let blockRanges):
             let canvas = CoreTextCanvasView(
                 attributedText: attributedText,
+                blockRanges: blockRanges,
                 highlightRange: initialHighlight,
-                highlightColor: theme.uiTTSHighlightColor
+                highlightColor: theme.uiTTSHighlightColor,
+                onLongPressParagraph: onLongPressParagraph
             )
             canvas.backgroundColor = .clear
             canvas.translatesAutoresizingMaskIntoConstraints = false
@@ -438,24 +584,84 @@ private final class ReaderPageViewController: UIViewController {
     }
 }
 
-/// CoreText 直接绘制画布：与 ChapterPaginator 像素级一致，并绘制听书高亮底块
+/// CoreText 直接绘制画布：与 ChapterPaginator 像素级一致，支持听书高亮底块与长按段落命中
 private final class CoreTextCanvasView: UIView {
     private let attributedText: NSAttributedString
+    private let blockRanges: [Int: NSRange]
+    private let onLongPressParagraph: (Int, String) -> Void
     var highlightRange: NSRange?
     var highlightColor: UIColor
 
-    init(attributedText: NSAttributedString, highlightRange: NSRange?, highlightColor: UIColor) {
+    init(
+        attributedText: NSAttributedString,
+        blockRanges: [Int: NSRange],
+        highlightRange: NSRange?,
+        highlightColor: UIColor,
+        onLongPressParagraph: @escaping (Int, String) -> Void
+    ) {
         self.attributedText = attributedText
+        self.blockRanges = blockRanges
         self.highlightRange = highlightRange
         self.highlightColor = highlightColor
+        self.onLongPressParagraph = onLongPressParagraph
         super.init(frame: .zero)
         isOpaque = false
         contentMode = .redraw
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.45
+        addGestureRecognizer(longPress)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, bounds.width > 10, bounds.height > 10 else { return }
+        let point = recognizer.location(in: self)
+        let ctPoint = CGPoint(x: point.x, y: bounds.height - point.y)
+
+        let framesetter = CTFramesetterCreateWithAttributedString(attributedText as CFAttributedString)
+        let path = CGPath(rect: bounds, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+
+        guard let lines = CTFrameGetLines(frame) as? [CTLine], !lines.isEmpty else { return }
+        var origins = Array(repeating: CGPoint.zero, count: lines.count)
+        CTFrameGetLineOrigins(frame, CFRange(location: 0, length: lines.count), &origins)
+
+        var matchedCharIndex: Int?
+        for (line, origin) in zip(lines, origins) {
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            let minY = origin.y - descent - 6
+            let maxY = origin.y + ascent + 6
+            if ctPoint.y >= minY && ctPoint.y <= maxY {
+                let relPoint = CGPoint(x: ctPoint.x - origin.x, y: ctPoint.y - origin.y)
+                let idx = CTLineGetStringIndexForPosition(line, relPoint)
+                if idx != kCFNotFound {
+                    matchedCharIndex = idx
+                    break
+                }
+            }
+        }
+
+        guard let charIndex = matchedCharIndex else { return }
+        for (blockIdx, range) in blockRanges {
+            if NSLocationInRange(charIndex, range) || charIndex == range.location + range.length {
+                let nsStr = attributedText.string as NSString
+                let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: nsStr.length))
+                guard safeRange.length > 0 else { continue }
+                let text = nsStr.substring(with: safeRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    onLongPressParagraph(blockIdx, text)
+                    return
+                }
+            }
+        }
     }
 
     override func draw(_ rect: CGRect) {

@@ -105,7 +105,13 @@ struct ReaderContainerView: View {
                             onTapCenter: { viewModel.toggleHUD() },
                             onDismissHUD: { viewModel.dismissHUDAndPanels() },
                             onRequestNextChapter: { Task { await viewModel.goNextChapter() } },
-                            onRequestPrevChapter: { Task { await viewModel.goPrevChapter(toLastPage: true) } }
+                            onRequestPrevChapter: { Task { await viewModel.goPrevChapter(toLastPage: true) } },
+                            onLongPressParagraph: { blockIdx, text in
+                                viewModel.presentParagraphActions(chapterURL: active.url, blockIndex: blockIdx, text: text)
+                            },
+                            onBrightnessSlide: { delta in
+                                viewModel.adjustBrightnessByDrag(delta: delta)
+                            }
                         )
                         .ignoresSafeArea(edges: .bottom)
                     } else {
@@ -139,6 +145,9 @@ struct ReaderContainerView: View {
                             onOpenToc: {
                                 viewModel.isHUDOpen = true
                                 viewModel.openPanel(.toc)
+                            },
+                            onLongPressParagraph: { chapURL, blockIdx, text in
+                                viewModel.presentParagraphActions(chapterURL: chapURL, blockIndex: blockIdx, text: text)
                             }
                         )
                         .ignoresSafeArea(edges: .bottom)
@@ -214,6 +223,23 @@ struct ReaderContainerView: View {
                 .transition(.move(edge: .bottom))
             }
 
+            // 左侧滑动亮度实时提示胶囊
+            if let brightText = viewModel.brightnessOverlayText {
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.max.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.accentColor)
+                    Text(brightText)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(0.82), in: Capsule())
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
+
             // 顶部轻提示 Toast
             if let toast = viewModel.toastMessage {
                 VStack {
@@ -278,6 +304,31 @@ struct ReaderContainerView: View {
                 }
             )
             .interactiveDismissDisabled(false)
+        }
+        .confirmationDialog(
+            "选中段落操作",
+            isPresented: Binding(
+                get: { viewModel.selectedParagraph != nil },
+                set: { if !$0 { viewModel.selectedParagraph = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("从本段开始听书") {
+                viewModel.startTTSFromSelectedParagraph()
+            }
+            Button("复制本段文字") {
+                viewModel.copySelectedParagraph()
+            }
+            Button("一键屏蔽此段（加入净化规则）", role: .destructive) {
+                Task { await viewModel.blockSelectedParagraph() }
+            }
+            Button("取消", role: .cancel) {
+                viewModel.selectedParagraph = nil
+            }
+        } message: {
+            if let text = viewModel.selectedParagraph?.text {
+                Text(text.count > 60 ? "\(text.prefix(60))…" : text)
+            }
         }
     }
 

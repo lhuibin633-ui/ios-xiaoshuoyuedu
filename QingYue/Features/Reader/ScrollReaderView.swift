@@ -31,6 +31,7 @@ struct ScrollReaderView: UIViewRepresentable {
     let onRetryAppendNext: () -> Void
     let onRequestLoadPrev: () -> Void
     let onOpenToc: () -> Void
+    let onLongPressParagraph: (String, Int, String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -97,6 +98,8 @@ struct ScrollReaderView: UIViewRepresentable {
         let convertQuotes: Bool
         let fontFamily: ReaderFontFamily
         let fontSize: Double
+        let fontBold: Bool
+        let letterSpacing: Double
         let lineHeight: Double
         let paragraphSpacing: Double
         let paddingX: Double
@@ -160,6 +163,8 @@ struct ScrollReaderView: UIViewRepresentable {
                 convertQuotes: state.settings.convertQuotes,
                 fontFamily: state.settings.fontFamily,
                 fontSize: state.settings.fontSize,
+                fontBold: state.settings.fontBold,
+                letterSpacing: state.settings.letterSpacing,
                 lineHeight: state.settings.lineHeight,
                 paragraphSpacing: state.settings.paragraphSpacing,
                 paddingX: state.settings.paddingX,
@@ -241,7 +246,19 @@ struct ScrollReaderView: UIViewRepresentable {
             prevBarContainer = topBar
 
             for (idx, chap) in chapters.enumerated() {
-                let section = ChapterSectionView(chapter: chap, settings: state.settings, theme: state.theme, showTopDivider: idx > 0)
+                let section = ChapterSectionView(
+                    chapter: chap,
+                    settings: state.settings,
+                    theme: state.theme,
+                    showTopDivider: idx > 0,
+                    onLongPressParagraph: { [weak self] blockIdx, text in
+                        guard let self else { return }
+                        if self.parent.settings.hapticFeedback {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.7)
+                        }
+                        self.parent.onLongPressParagraph(chap.url, blockIdx, text)
+                    }
+                )
                 stackView.addArrangedSubview(section)
                 sectionViews[chap.url] = section
                 renderedURLs.append(chap.url)
@@ -300,7 +317,19 @@ struct ScrollReaderView: UIViewRepresentable {
                 if let existing = sectionViews[chap.url] {
                     existing.setShowTopDivider(idx > 0)
                 } else {
-                    let section = ChapterSectionView(chapter: chap, settings: state.settings, theme: state.theme, showTopDivider: idx > 0)
+                    let section = ChapterSectionView(
+                        chapter: chap,
+                        settings: state.settings,
+                        theme: state.theme,
+                        showTopDivider: idx > 0,
+                        onLongPressParagraph: { [weak self] blockIdx, text in
+                            guard let self else { return }
+                            if self.parent.settings.hapticFeedback {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred(intensity: 0.7)
+                            }
+                            self.parent.onLongPressParagraph(chap.url, blockIdx, text)
+                        }
+                    )
                     let stackIdx = min(idx + 1, max(1, stackView.arrangedSubviews.count - 1))
                     stackView.insertArrangedSubview(section, at: stackIdx)
                     sectionViews[chap.url] = section
@@ -547,8 +576,16 @@ private final class SafeAreaNotifyingScrollView: UIScrollView {
 private final class ChapterSectionView: UIView {
     private let dividerView = UIView()
     private var paragraphWrappers: [Int: UIView] = [:]
+    private let onLongPressParagraph: (Int, String) -> Void
 
-    init(chapter: NovelChapter, settings: ReaderSettings, theme: ReaderTheme, showTopDivider: Bool) {
+    init(
+        chapter: NovelChapter,
+        settings: ReaderSettings,
+        theme: ReaderTheme,
+        showTopDivider: Bool,
+        onLongPressParagraph: @escaping (Int, String) -> Void
+    ) {
+        self.onLongPressParagraph = onLongPressParagraph
         super.init(frame: .zero)
         let padX = CGFloat(settings.paddingX)
         let converter = ChineseConverter.shared
@@ -625,7 +662,8 @@ private final class ChapterSectionView: UIView {
         stack.addArrangedSubview(metaRow)
         stack.setCustomSpacing(CGFloat(settings.fontSize * 1.05), after: metaRow)
 
-        let bodyFont = settings.fontFamily.uiFont(size: CGFloat(settings.fontSize), bold: false)
+        let bodyFont = settings.fontFamily.uiFont(size: CGFloat(settings.fontSize), bold: settings.fontBold)
+        let kern = CGFloat(max(0, min(2.5, settings.letterSpacing)))
         let bodyPara = NSMutableParagraphStyle()
         bodyPara.lineHeightMultiple = CGFloat(settings.lineHeight)
         bodyPara.firstLineHeadIndent = settings.textIndent ? CGFloat(settings.fontSize * 2.0) : 0
@@ -645,6 +683,7 @@ private final class ChapterSectionView: UIView {
                     .font: bodyFont,
                     .foregroundColor: theme.uiTextColor,
                     .paragraphStyle: bodyPara,
+                    .kern: kern,
                 ])
                 label.translatesAutoresizingMaskIntoConstraints = false
                 wrapper.addSubview(label)
@@ -654,6 +693,11 @@ private final class ChapterSectionView: UIView {
                     label.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 3),
                     label.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor, constant: -3),
                 ])
+                let longPress = ParagraphLongPressGesture(target: self, action: #selector(handleParagraphLongPress(_:)))
+                longPress.minimumPressDuration = 0.45
+                longPress.blockIndex = idx
+                longPress.paragraphText = converted
+                wrapper.addGestureRecognizer(longPress)
                 stack.addArrangedSubview(wrapper)
                 paragraphWrappers[idx] = wrapper
 
@@ -677,6 +721,11 @@ private final class ChapterSectionView: UIView {
         dividerView.isHidden = !visible
     }
 
+    @objc private func handleParagraphLongPress(_ recognizer: ParagraphLongPressGesture) {
+        guard recognizer.state == .began else { return }
+        onLongPressParagraph(recognizer.blockIndex, recognizer.paragraphText)
+    }
+
     @discardableResult
     func applyTTSHighlight(blockIndex: Int, color: UIColor) -> UIView? {
         var matched: UIView?
@@ -690,6 +739,11 @@ private final class ChapterSectionView: UIView {
         }
         return matched
     }
+}
+
+private final class ParagraphLongPressGesture: UILongPressGestureRecognizer {
+    var blockIndex: Int = 0
+    var paragraphText: String = ""
 }
 
 private final class PaddedLabel: UILabel {

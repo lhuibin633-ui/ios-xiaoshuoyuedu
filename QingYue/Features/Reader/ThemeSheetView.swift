@@ -1,15 +1,23 @@
 import SwiftUI
+import UIKit
 
 struct ThemeSheetView: View {
     @EnvironmentObject private var settingsStore: SettingsStore
     let theme: ReaderTheme
     let onClose: () -> Void
 
+    @State private var screenBrightness: Double = Double(UIScreen.main.brightness)
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 6)
+    private let dimmerPresets: [(label: String, value: Double)] = [
+        ("极暗", 45),
+        ("夜间", 65),
+        ("舒适", 85),
+        ("正常", 100),
+    ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            sheetHeader(title: "护眼主题与夜间亮度", theme: theme, onClose: onClose)
+        VStack(alignment: .leading, spacing: 16) {
+            sheetHeader(title: "护眼主题与亮度调节", theme: theme, onClose: onClose)
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("阅读主题")
@@ -44,9 +52,42 @@ struct ThemeSheetView: View {
                 }
             }
 
+            // 系统屏幕亮度直调（免下拉控制中心）
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("深夜柔光遮罩（低于系统最低亮度护眼）")
+                    Text("系统屏幕亮度")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.mutedColor)
+                    Spacer()
+                    Text("\(Int((screenBrightness * 100).rounded()))%")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(theme.titleColor)
+                }
+                HStack(spacing: 10) {
+                    Image(systemName: "sun.min")
+                        .font(.caption)
+                        .foregroundStyle(theme.mutedColor)
+                    Slider(
+                        value: Binding(
+                            get: { screenBrightness },
+                            set: { val in
+                                screenBrightness = val
+                                UIScreen.main.brightness = CGFloat(val)
+                            }
+                        ),
+                        in: 0.05...1.0
+                    )
+                    .tint(theme.accentColor)
+                    Image(systemName: "sun.max.fill")
+                        .font(.caption)
+                        .foregroundStyle(theme.mutedColor)
+                }
+            }
+
+            // 深夜柔光遮罩 + 快捷档位
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("深夜柔光遮罩（分页模式可沿左边缘上下滑调节）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(theme.mutedColor)
                     Spacer()
@@ -63,6 +104,26 @@ struct ThemeSheetView: View {
                     step: 1
                 )
                 .tint(theme.accentColor)
+
+                HStack(spacing: 8) {
+                    ForEach(dimmerPresets, id: \.label) { preset in
+                        let active = abs(settingsStore.settings.brightness - preset.value) < 3
+                        Button {
+                            settingsStore.update { $0.brightness = preset.value }
+                        } label: {
+                            Text("\(preset.label) \(Int(preset.value))%")
+                                .font(.caption2.weight(active ? .semibold : .medium))
+                                .foregroundStyle(active ? theme.accentColor : theme.mutedColor)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    active ? theme.accentSoftColor : theme.cardColor,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             Toggle(isOn: Binding(
@@ -83,6 +144,9 @@ struct ThemeSheetView: View {
         .padding(.horizontal, 18)
         .padding(.top, 12)
         .padding(.bottom, 18)
+        .onAppear {
+            screenBrightness = Double(UIScreen.main.brightness)
+        }
     }
 }
 
