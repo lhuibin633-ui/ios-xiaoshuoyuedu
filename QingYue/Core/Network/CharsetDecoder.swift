@@ -113,13 +113,19 @@ public enum CharsetDecoder {
         }
     }
 
-    /// 多级编码识别：字节 BOM/meta > HTTP Content-Type > fallbackCharset > 严格 UTF-8 > GB18030 > Big5 > 宽容 UTF-8
-    public static func decode(data: Data, contentType: String? = nil, fallbackCharset: String? = nil) -> DecodedHTML {
+    /// 多级编码识别：forcedCharset > 字节 BOM/meta > HTTP Content-Type > fallbackCharset > 严格 UTF-8 > GB18030 > Big5 > 宽容 UTF-8
+    public static func decode(
+        data: Data,
+        contentType: String? = nil,
+        fallbackCharset: String? = nil,
+        forcedCharset: String? = nil
+    ) -> DecodedHTML {
         guard !data.isEmpty else {
             return DecodedHTML(html: "", charset: "utf-8")
         }
 
         let rawCandidates = [
+            normalizeCharset(forcedCharset),
             detectCharsetFromBytes(data),
             detectCharsetFromHeader(contentType),
             normalizeCharset(fallbackCharset),

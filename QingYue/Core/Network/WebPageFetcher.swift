@@ -183,6 +183,7 @@ public final class WebPageFetcher: @unchecked Sendable {
         urlString: String,
         referer: String? = nil,
         fallbackCharset: String? = nil,
+        forcedCharset: String? = nil,
         timeout: TimeInterval = 15
     ) async throws -> FetchedPage {
         guard let url = URL(string: urlString) else {
@@ -208,7 +209,12 @@ public final class WebPageFetcher: @unchecked Sendable {
             await persistResponseCookies(from: http, url: respURL)
         }
         let contentType = http?.value(forHTTPHeaderField: "Content-Type")
-        let decoded = CharsetDecoder.decode(data: data, contentType: contentType, fallbackCharset: fallbackCharset)
+        let decoded = CharsetDecoder.decode(
+            data: data,
+            contentType: contentType,
+            fallbackCharset: fallbackCharset,
+            forcedCharset: forcedCharset
+        )
         if Self.isVerificationGate(html: decoded.html, statusCode: statusCode, finalURL: finalURL) {
             if let host = url.host { markHostPrefersWebView(host) }
             throw WebFetchError.verificationRequired(finalURL)
@@ -219,11 +225,12 @@ public final class WebPageFetcher: @unchecked Sendable {
         return FetchedPage(html: decoded.html, finalURL: finalURL, charset: decoded.charset, usedWebViewFallback: false)
     }
 
-    /// 抓取单章并自动拼接同章分页（支持隐藏 WKWebView 动态渲染回退）
+    /// 抓取单章并自动拼接同章分页（支持隐藏 WKWebView 动态渲染回退与强制编码覆盖）
     public func fetchAndExtractChapter(
         urlString: String,
         referer: String? = nil,
         fallbackCharset: String? = nil,
+        forcedCharset: String? = nil,
         customFilters: [String] = [],
         allowWebViewFallback: Bool = true
     ) async throws -> NovelChapter {
@@ -231,6 +238,7 @@ public final class WebPageFetcher: @unchecked Sendable {
             urlString: urlString,
             referer: referer,
             fallbackCharset: fallbackCharset,
+            forcedCharset: forcedCharset,
             customFilters: customFilters,
             allowWebViewFallback: allowWebViewFallback
         )
@@ -245,6 +253,7 @@ public final class WebPageFetcher: @unchecked Sendable {
                 urlString: subURL,
                 referer: initial.url,
                 fallbackCharset: initial.charset,
+                forcedCharset: forcedCharset,
                 customFilters: customFilters,
                 allowWebViewFallback: allowWebViewFallback
             )
@@ -256,17 +265,24 @@ public final class WebPageFetcher: @unchecked Sendable {
         urlString: String,
         referer: String?,
         fallbackCharset: String?,
+        forcedCharset: String?,
         customFilters: [String],
         allowWebViewFallback: Bool
     ) async throws -> NovelChapter {
         var lastError: Error = WebFetchError.emptyContent
-        var detectedCharset = fallbackCharset ?? "utf-8"
+        var detectedCharset = forcedCharset ?? fallbackCharset ?? "utf-8"
         let targetURL = URL(string: urlString)
-        let preferWebView = allowWebViewFallback && (targetURL.map { shouldPreferWebView(for: $0) } ?? false)
+        let hasForcedCharset = !(forcedCharset?.isEmpty ?? true)
+        let preferWebView = !hasForcedCharset && allowWebViewFallback && (targetURL.map { shouldPreferWebView(for: $0) } ?? false)
 
         if !preferWebView {
             do {
-                let page = try await fetchHTML(urlString: urlString, referer: referer, fallbackCharset: fallbackCharset)
+                let page = try await fetchHTML(
+                    urlString: urlString,
+                    referer: referer,
+                    fallbackCharset: fallbackCharset,
+                    forcedCharset: forcedCharset
+                )
                 detectedCharset = page.charset
                 if let chapter = NovelExtractor.extractChapter(
                     fromHTML: page.html,
@@ -312,11 +328,13 @@ public final class WebPageFetcher: @unchecked Sendable {
         urlString: String,
         referer: String?,
         fallbackCharset: String?,
+        forcedCharset: String?,
         customFilters: [String],
         allowWebViewFallback: Bool
     ) async throws -> FetchedPage {
         let targetURL = URL(string: urlString)
-        if allowWebViewFallback, let targetURL, shouldPreferWebView(for: targetURL) {
+        let hasForcedCharset = !(forcedCharset?.isEmpty ?? true)
+        if !hasForcedCharset, allowWebViewFallback, let targetURL, shouldPreferWebView(for: targetURL) {
             let rendered = try await HiddenWebFetcher.shared.fetchRenderedHTML(url: targetURL, referer: referer, timeout: 15)
             if Self.isVerificationGate(html: rendered.html, statusCode: 200, finalURL: rendered.finalURL) {
                 throw WebFetchError.verificationRequired(rendered.finalURL.isEmpty ? urlString : rendered.finalURL)
@@ -325,7 +343,12 @@ public final class WebPageFetcher: @unchecked Sendable {
         }
 
         do {
-            let page = try await fetchHTML(urlString: urlString, referer: referer, fallbackCharset: fallbackCharset)
+            let page = try await fetchHTML(
+                urlString: urlString,
+                referer: referer,
+                fallbackCharset: fallbackCharset,
+                forcedCharset: forcedCharset
+            )
             if let chap = NovelExtractor.extractChapter(
                 fromHTML: page.html,
                 url: page.finalURL,

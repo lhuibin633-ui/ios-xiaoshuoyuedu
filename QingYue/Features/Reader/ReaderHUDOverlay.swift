@@ -80,6 +80,24 @@ struct ReaderHUDOverlay: View {
                 .frame(maxWidth: .infinity)
 
                 Button {
+                    viewModel.openPanel(.aiProofread)
+                } label: {
+                    Group {
+                        if viewModel.isAIProofreading {
+                            ProgressView()
+                                .tint(theme.accentColor)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(viewModel.activeChapterQuality.hasIssues ? theme.accentColor : theme.titleColor)
+                        }
+                    }
+                    .frame(width: 28, height: 34)
+                }
+                .accessibilityLabel("AI 乱码精校与编码")
+
+                Button {
                     Task { await viewModel.refreshCurrentChapter() }
                 } label: {
                     Group {

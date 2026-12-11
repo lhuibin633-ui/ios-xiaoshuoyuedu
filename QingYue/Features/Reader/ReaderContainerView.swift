@@ -381,6 +381,10 @@ struct ReaderContainerView: View {
             OfflineDownloadSheetView(viewModel: viewModel, theme: theme) {
                 viewModel.activePanel = nil
             }
+        case .aiProofread:
+            AIProofreadSheetView(viewModel: viewModel, theme: theme) {
+                viewModel.activePanel = nil
+            }
         case .toc:
             EmptyView()
         }

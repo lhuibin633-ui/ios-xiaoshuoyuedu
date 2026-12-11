@@ -27,16 +27,18 @@ public final class OfflineCacheService: ObservableObject {
         bookID: String,
         referer: String? = nil,
         fallbackCharset: String? = nil,
+        forcedCharset: String? = nil,
         customFilters: [String] = [],
         forceRefresh: Bool = false
     ) async throws -> NovelChapter {
-        if !forceRefresh, let cached = await database.loadCachedChapter(url: url) {
+        if !forceRefresh, forcedCharset == nil, let cached = await database.loadCachedChapter(url: url) {
             return cached
         }
         let chapter = try await fetcher.fetchAndExtractChapter(
             urlString: url,
             referer: referer,
             fallbackCharset: fallbackCharset,
+            forcedCharset: forcedCharset,
             customFilters: customFilters,
             allowWebViewFallback: true
         )

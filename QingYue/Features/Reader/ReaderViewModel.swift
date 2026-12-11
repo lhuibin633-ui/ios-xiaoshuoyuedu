@@ -8,6 +8,7 @@ enum ReaderPanel: String, Identifiable {
     case autoTTS
     case theme
     case settings
+    case aiProofread
 
     var id: String { rawValue }
 }
@@ -68,6 +69,11 @@ final class ReaderViewModel: ObservableObject {
     @Published var selectedParagraph: ParagraphActionTarget?
     @Published var brightnessOverlayText: String?
 
+    // 本地乱码体检与 AI 精校状态
+    @Published private(set) var activeChapterQuality: ChapterQualityReport = .clean
+    @Published private(set) var isAIProofreading: Bool = false
+    @Published private(set) var aiLastStatusMessage: String?
+
     // 滚动模式同步令牌
     @Published private(set) var scrollResetToken: Int = 0
     @Published private(set) var pendingScrollRatio: Double?
@@ -113,6 +119,8 @@ final class ReaderViewModel: ObservableObject {
     private let volumeHandler = VolumeButtonHandler()
 
     private var memoryCache: [String: NovelChapter] = [:]
+    private var originalChaptersBeforeAI: [String: NovelChapter] = [:]
+    private var autoFixedURLs = Set<String>()
     private var tocLoadedURL: String = ""
     private var ttsBlockIndexMap: [Int] = []
     private var saveProgressTask: Task<Void, Never>?
@@ -200,6 +208,12 @@ final class ReaderViewModel: ObservableObject {
     var hasNextChapterForLast: Bool {
         guard let last = chapters.last else { return false }
         return !resolvedNextURL(for: last).isEmpty
+    }
+
+    var canRestoreActiveChapterOriginal: Bool {
+        guard let cur = activeChapter else { return false }
+        let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+        return originalChaptersBeforeAI[key] != nil
     }
 
     var sleepTimerBadgeText: String? {
@@ -318,6 +332,7 @@ final class ReaderViewModel: ObservableObject {
         await refreshCacheStats()
         // 仅读取本地已缓存目录（不发网络请求），彻底避免进章时后台联网抓目录触发网站风控
         await loadCachedTocOnly()
+        inspectActiveChapterQuality(allowAutoFix: true)
     }
 
     func cleanupOnExit() {
@@ -520,6 +535,7 @@ final class ReaderViewModel: ObservableObject {
 
             prefetchUpcoming(from: nextChapter)
             await refreshCacheStats()
+            inspectActiveChapterQuality(allowAutoFix: true)
             showToast(tr(nextChapter.title))
 
             if wasSpeaking {
@@ -571,6 +587,10 @@ final class ReaderViewModel: ObservableObject {
             contentRevision += 1
             await recordBookAndHost(for: refreshed)
             await refreshCacheStats()
+            let normKey = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+            originalChaptersBeforeAI.removeValue(forKey: normKey)
+            autoFixedURLs.remove(normKey)
+            inspectActiveChapterQuality(allowAutoFix: true)
             showToast("已重新抓取：\(tr(refreshed.title))")
         } catch WebFetchError.verificationRequired(let verifyURL) {
             presentVerification(urlString: verifyURL) { [weak self] in
@@ -748,6 +768,7 @@ final class ReaderViewModel: ObservableObject {
                 await recordBookAndHost(for: current)
                 prefetchUpcoming(from: current)
             }
+            inspectActiveChapterQuality(allowAutoFix: true)
         }
         scheduleSaveProgress()
     }
@@ -911,6 +932,142 @@ final class ReaderViewModel: ObservableObject {
 
     func bumpContentRevision() {
         contentRevision += 1
+        inspectActiveChapterQuality(allowAutoFix: false)
+    }
+
+    // MARK: - 本地乱码检测、AI 精校与编码切换
+
+    func inspectActiveChapterQuality(allowAutoFix: Bool) {
+        guard let cur = activeChapter else {
+            activeChapterQuality = .clean
+            return
+        }
+        let report = GarbledTextDetector.analyze(
+            chapter: cur,
+            mode: settingsStore.settings.convertMode,
+            convertQuotes: settingsStore.settings.convertQuotes
+        )
+        activeChapterQuality = report
+
+        guard allowAutoFix, report.hasIssues else { return }
+        let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+        if report.kind == .possibleEncodingError {
+            showToast("检测到疑似编码乱码，点顶栏 ✨ 可切换 GB18030/Big5 重抓")
+            return
+        }
+        if report.kind == .localNoiseOrCorruption,
+           settingsStore.settings.aiAutoFixOnDetect,
+           !settingsStore.settings.aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !autoFixedURLs.contains(key),
+           !isAIProofreading {
+            autoFixedURLs.insert(key)
+            Task { [weak self] in
+                await self?.runAIProofread(forceFullChapter: false, silentNoChange: true)
+            }
+        }
+    }
+
+    func runAIProofread(forceFullChapter: Bool, silentNoChange: Bool = false) async {
+        guard !isAIProofreading, let cur = activeChapter else { return }
+        let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+        isAIProofreading = true
+        aiLastStatusMessage = nil
+        defer { isAIProofreading = false }
+
+        if !silentNoChange {
+            showToast(forceFullChapter ? "AI 正在深度精校全章…" : "AI 正在修复疑似乱码段落…")
+        }
+
+        do {
+            let result = try await AIProofreadService.shared.proofreadChapter(
+                cur,
+                settings: settingsStore.settings,
+                report: activeChapterQuality,
+                forceFullChapter: forceFullChapter
+            )
+            guard !isClosed else { return }
+            if result.fixedCount > 0 {
+                if originalChaptersBeforeAI[key] == nil {
+                    originalChaptersBeforeAI[key] = cur
+                }
+                if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
+                    chapters[idx] = result.chapter
+                }
+                storeInMemory(result.chapter)
+                await database.saveCachedChapter(result.chapter, bookID: resolvedBookID(for: result.chapter))
+                contentRevision += 1
+                inspectActiveChapterQuality(allowAutoFix: false)
+                let msg = "AI 已修复 \(result.fixedCount) 段乱码/错字（已缓存）"
+                aiLastStatusMessage = msg
+                showToast(msg)
+            } else {
+                let msg = "已检查 \(result.inspectedCount) 段，未发现需要修复的内容"
+                aiLastStatusMessage = msg
+                if !silentNoChange {
+                    showToast(msg)
+                }
+            }
+        } catch {
+            let msg = error.localizedDescription
+            aiLastStatusMessage = msg
+            if !silentNoChange {
+                showToast(msg)
+            }
+        }
+    }
+
+    func restoreOriginalChapterBeforeAI() async {
+        guard let cur = activeChapter else { return }
+        let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+        guard let original = originalChaptersBeforeAI.removeValue(forKey: key) else { return }
+        if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
+            chapters[idx] = original
+        }
+        storeInMemory(original)
+        await database.saveCachedChapter(original, bookID: resolvedBookID(for: original))
+        contentRevision += 1
+        inspectActiveChapterQuality(allowAutoFix: false)
+        aiLastStatusMessage = "已还原 AI 精校前原文"
+        showToast("已还原 AI 精校前原文")
+    }
+
+    /// 强制以指定字符集重新抓取当前章（解决 GBK / Big5 / UTF-8 误判导致的整章编码乱码）
+    func reloadCurrentChapterWithCharset(_ forcedCharset: String?) async {
+        guard !isRefreshingChapter, let cur = activeChapter else { return }
+        isRefreshingChapter = true
+        defer { isRefreshingChapter = false }
+        let label = forcedCharset?.uppercased() ?? "自动识别"
+        showToast("正在以 \(label) 编码重抓本章…")
+
+        do {
+            let refreshed = try await cacheService.getOrFetchChapter(
+                url: cur.url,
+                bookID: resolvedBookID(for: cur),
+                referer: effectiveTocURL.isEmpty ? nil : effectiveTocURL,
+                fallbackCharset: nil,
+                forcedCharset: forcedCharset,
+                customFilters: settingsStore.settings.customFilters,
+                forceRefresh: true
+            )
+            guard !isClosed else { return }
+            let key = NovelChapter.normalizeURLKey(cur.url) ?? cur.url
+            originalChaptersBeforeAI.removeValue(forKey: key)
+            autoFixedURLs.remove(key)
+            if let idx = chapters.firstIndex(where: { NovelExtractor.isSameURL($0.url, cur.url) }) {
+                chapters[idx] = refreshed
+            }
+            storeInMemory(refreshed)
+            contentRevision += 1
+            inspectActiveChapterQuality(allowAutoFix: false)
+            aiLastStatusMessage = "已切换为 \(refreshed.charset.uppercased()) 编码重新加载"
+            showToast("已用 \(refreshed.charset.uppercased()) 编码重新加载")
+        } catch WebFetchError.verificationRequired(let verifyURL) {
+            presentVerification(urlString: verifyURL) { [weak self] in
+                await self?.reloadCurrentChapterWithCharset(forcedCharset)
+            }
+        } catch {
+            showToast("编码重抓失败：\(error.localizedDescription)")
+        }
     }
 
     // MARK: - 长按段落快捷操作与手感微调

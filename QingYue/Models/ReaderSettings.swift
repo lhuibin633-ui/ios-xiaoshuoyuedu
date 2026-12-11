@@ -111,6 +111,47 @@ public enum ReaderFontFamily: String, Codable, CaseIterable, Identifiable, Senda
     }
 }
 
+/// AI 乱码精校服务商预设（同时原生支持 Google Gemini 与 OpenAI 兼容协议）
+public enum AIProviderPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case gemini
+    case deepseek
+    case siliconflow
+    case customOpenAI
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .gemini: return "Gemini"
+        case .deepseek: return "DeepSeek"
+        case .siliconflow: return "硅基流动"
+        case .customOpenAI: return "自定义"
+        }
+    }
+
+    public var defaultBaseURL: String {
+        switch self {
+        case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .deepseek: return "https://api.deepseek.com/v1"
+        case .siliconflow: return "https://api.siliconflow.cn/v1"
+        case .customOpenAI: return "https://api.openai.com/v1"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .gemini: return "gemini-2.5-flash"
+        case .deepseek: return "deepseek-chat"
+        case .siliconflow: return "Qwen/Qwen2.5-7B-Instruct"
+        case .customOpenAI: return "gpt-4o-mini"
+        }
+    }
+
+    public var isGeminiNative: Bool {
+        self == .gemini
+    }
+}
+
 /// 浏览器快捷搜索引擎
 public enum SearchEngine: String, Codable, CaseIterable, Identifiable, Sendable {
     case bing
@@ -184,6 +225,12 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
     public var autoEnterGlobal: Bool = false
     /// 自定义净化规则（每行一条，支持 /pattern/flags 正则）
     public var customFilters: [String] = []
+    /// AI 乱码精校配置（支持 Gemini 官方 API 与 OpenAI 兼容接口）
+    public var aiAutoFixOnDetect: Bool = false
+    public var aiProvider: AIProviderPreset = .gemini
+    public var aiBaseURL: String = AIProviderPreset.gemini.defaultBaseURL
+    public var aiModel: String = AIProviderPreset.gemini.defaultModel
+    public var aiAPIKey: String = ""
 
     public init() {}
 
@@ -216,6 +263,11 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         case searchEngine
         case autoEnterGlobal
         case customFilters
+        case aiAutoFixOnDetect
+        case aiProvider
+        case aiBaseURL
+        case aiModel
+        case aiAPIKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -248,6 +300,11 @@ public struct ReaderSettings: Codable, Equatable, Sendable {
         searchEngine = try c.decodeIfPresent(SearchEngine.self, forKey: .searchEngine) ?? .bing
         autoEnterGlobal = try c.decodeIfPresent(Bool.self, forKey: .autoEnterGlobal) ?? false
         customFilters = try c.decodeIfPresent([String].self, forKey: .customFilters) ?? []
+        aiAutoFixOnDetect = try c.decodeIfPresent(Bool.self, forKey: .aiAutoFixOnDetect) ?? false
+        aiProvider = try c.decodeIfPresent(AIProviderPreset.self, forKey: .aiProvider) ?? .gemini
+        aiBaseURL = try c.decodeIfPresent(String.self, forKey: .aiBaseURL) ?? aiProvider.defaultBaseURL
+        aiModel = try c.decodeIfPresent(String.self, forKey: .aiModel) ?? aiProvider.defaultModel
+        aiAPIKey = try c.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? ""
     }
 
     /// 遮罩不透明度（0.0 ~ 0.65）

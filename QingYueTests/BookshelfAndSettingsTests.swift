@@ -41,6 +41,8 @@ final class BookshelfAndSettingsTests: XCTestCase {
         XCTAssertTrue(decoded.hapticFeedback)
         XCTAssertFalse(decoded.fontBold)
         XCTAssertEqual(decoded.letterSpacing, 0.4, accuracy: 0.001)
+        XCTAssertEqual(decoded.aiProvider, .gemini)
+        XCTAssertFalse(decoded.aiAutoFixOnDetect)
         XCTAssertEqual(decoded.customFilters, ["测试广告"])
     }
 
@@ -122,5 +124,74 @@ final class BookshelfAndSettingsTests: XCTestCase {
         XCTAssertFalse(fetcher.shouldPreferWebView(for: url))
         fetcher.markHostPrefersWebView("GUARDED.EXAMPLE.COM")
         XCTAssertTrue(fetcher.shouldPreferWebView(for: url))
+    }
+
+    func testGarbledTextDetectorClassifiesCleanLocalEncodingAndFontEncryption() {
+        let cleanChapter = NovelChapter(
+            url: "https://ex.com/1.html",
+            title: "第一章",
+            bookTitle: "测试",
+            blocks: [
+                .text("夜风拂过竹林，少年收起长剑，缓缓吐出一口浊气。"),
+                .text("远处灯火微明，青石板路泛着淡淡的雨后水光。"),
+            ]
+        )
+        XCTAssertEqual(GarbledTextDetector.analyze(chapter: cleanChapter).kind, .clean)
+
+        let localCorrupt = NovelChapter(
+            url: "https://ex.com/2.html",
+            title: "第二章",
+            bookTitle: "测试",
+            blocks: [
+                .text("第一段完全正常，没有任何异常符号。"),
+                .text("他一剑刺入xiong口，冷声道：这厮竟敢*死我！"),
+                .text("话音未落，3w.badsite.com 剑气已破空而至。"),
+            ]
+        )
+        let localReport = GarbledTextDetector.analyze(chapter: localCorrupt)
+        XCTAssertEqual(localReport.kind, .localNoiseOrCorruption)
+        XCTAssertEqual(localReport.anomalousParagraphs.map(\.blockIndex), [1, 2])
+
+        let encodingBroken = NovelChapter(
+            url: "https://ex.com/3.html",
+            title: "第三章",
+            bookTitle: "测试",
+            blocks: [
+                .text("锟斤拷锟斤拷锟斤拷Ã¥Â¤Â§Ã¤Â¸Â­Ã¦Â–Â‡乱码测试"),
+            ]
+        )
+        XCTAssertEqual(GarbledTextDetector.analyze(chapter: encodingBroken).kind, .possibleEncodingError)
+
+        let puaEncrypted = NovelChapter(
+            url: "https://ex.com/4.html",
+            title: "第四章",
+            bookTitle: "测试",
+            blocks: [
+                .text(String(repeating: "\u{E001}\u{E002}\u{E003}", count: 8) + "正常文字"),
+            ]
+        )
+        XCTAssertEqual(GarbledTextDetector.analyze(chapter: puaEncrypted).kind, .possibleFontEncryption)
+    }
+
+    func testAIProofreadFixesJSONParser() {
+        let fenced = """
+        ```json
+        {"fixes":[{"id": 1, "text": "他一剑刺入胸口，冷声道！"}, {"id": "3", "text": "剑气破空而至。"}]}
+        ```
+        """
+        let parsed = AIProofreadService.parseFixesJSON(fenced)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0].id, 1)
+        XCTAssertEqual(parsed[0].text, "他一剑刺入胸口，冷声道！")
+        XCTAssertEqual(parsed[1].id, 3)
+        XCTAssertEqual(parsed[1].text, "剑气破空而至。")
+    }
+
+    func testCharsetDecoderRespectsForcedCharset() throws {
+        let html = "<html><head><meta charset=\"utf-8\"></head><body>凡人修仙传正文内容</body></html>"
+        let gbkData = try XCTUnwrap(html.data(using: CharsetDecoder.gb18030Encoding))
+        let decoded = CharsetDecoder.decode(data: gbkData, contentType: "text/html; charset=utf-8", forcedCharset: "gb18030")
+        XCTAssertEqual(decoded.charset, "gb18030")
+        XCTAssertTrue(decoded.html.contains("凡人修仙传正文内容"))
     }
 }
